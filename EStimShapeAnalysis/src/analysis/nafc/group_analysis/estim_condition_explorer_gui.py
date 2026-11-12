@@ -798,7 +798,7 @@ class EstimConditionExplorer(QMainWindow):
         """Load (and cache) the table + nulls for (algorithm label, metric);
         False if loading failed."""
         if key not in self._tables:
-            self.status.setText(f"Loading {key}… (first load computes half-distances)")
+            self.status.setText(f"Loading {key}… (first load computes cluster sizes)")
             QApplication.setOverrideCursor(Qt.WaitCursor)
             QApplication.processEvents()
             try:

@@ -92,6 +92,7 @@ from src.analysis.nafc.group_analysis.compute_estim_neighbor_scores import (
     prepare_session_metrics,
     _physical_neighbors,
 )
+from src.analysis.nafc.group_analysis import cluster_size_metrics as csm
 from src.cluster.cluster_isolation_score import fetch_active_estim_channels_by_spec
 from clat.util.connection import Connection
 
@@ -827,6 +828,31 @@ def compute_session_half_distance(session_id, *, exclude_other_estim=True,
     return out
 
 
+def _size_metric(cluster_size_metric=None, *, far_fraction=DEFAULT_FAR_FRACTION,
+                 near_bins=DEFAULT_NEAR_BINS, bin_agg=DEFAULT_BIN_AGG,
+                 smoothing=DEFAULT_SMOOTHING):
+    """The cluster-size metric object to use. cluster_size_metric: a name from
+    cluster_size_metrics.CLUSTER_SIZE_METRICS, a metric object, or None = the shared
+    config's iso.COMPARISON_CLUSTER_SIZE_METRIC (read at call time). 'half_distance'
+    takes the far_fraction / near_bins / bin_agg / smoothing given here."""
+    if cluster_size_metric is None:
+        cluster_size_metric = iso.COMPARISON_CLUSTER_SIZE_METRIC
+    if cluster_size_metric == 'half_distance':
+        return csm.HalfDistance(far_fraction=far_fraction, near_bins=near_bins,
+                                bin_agg=bin_agg, smoothing=smoothing)
+    return csm.resolve_metric(cluster_size_metric)
+
+
+def _size_label(cluster_size_metric=None):
+    """Axis label of the cluster size (HALFDIST_COL holds whichever metric is used)."""
+    return _size_metric(cluster_size_metric).label
+
+
+def _size_file_tag(cluster_size_metric=None):
+    """'' for the default half-distance, else '__<metric key>' for output filenames."""
+    return csm.metric_suffix(_size_metric(cluster_size_metric))
+
+
 # In-process cache for the expensive table builders below, so running several
 # mains in one script (ratio, rate/effect regressions, smoothed curves, ...) builds
 # each table ONCE. Keyed on the fully-bound call arguments (defaults applied), so
@@ -843,6 +869,9 @@ def _cached_table(fn):
     def wrapper(*args, **kwargs):
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
+        if bound.arguments.get('cluster_size_metric', 0) is None:
+            # None = the config's metric: key on what it is right now
+            bound.arguments['cluster_size_metric'] = iso.COMPARISON_CLUSTER_SIZE_METRIC
         key = (fn.__name__, repr(sorted(bound.arguments.items())))
         if key in _TABLE_CACHE:
             print(f"[cache] reusing {fn.__name__} result")
@@ -866,10 +895,12 @@ def build_current_spread_halfdist_table(trial_types, *, start_session_id=None,
                                         near_bins=DEFAULT_NEAR_BINS,
                                         bin_agg=DEFAULT_BIN_AGG,
                                         smoothing=DEFAULT_SMOOTHING,
-                                        corr_method='spearman'):
+                                        corr_method='spearman',
+                                        cluster_size_metric=None):
     """Per-(session, estim_spec, trial_type) table with current_per_second, estim
-    effect, and the correlation half-distance. Returns the DataFrame (empty if
-    nothing matched)."""
+    effect, and the cluster size in HALFDIST_COL (the correlation half-distance by
+    default; cluster_size_metric picks another, None = the shared config's
+    COMPARISON_CLUSTER_SIZE_METRIC). Returns the DataFrame (empty if nothing matched)."""
     frames = []
     for tt in trial_types:
         rc = _rc_for_trial_type(base_required_conditions, tt)
@@ -888,20 +919,20 @@ def build_current_spread_halfdist_table(trial_types, *, start_session_id=None,
     df = pd.concat(frames, ignore_index=True)
     _attach_estim_metrics(df)
 
+    size_metric = _size_metric(cluster_size_metric, far_fraction=far_fraction,
+                               near_bins=near_bins, bin_agg=bin_agg, smoothing=smoothing)
     hd_by_session = {}
     for sid in sorted(df['session_id'].unique().tolist()):
-        print(f"\n=== correlation half-distance for session {sid} ===")
-        hd_by_session[sid] = compute_session_half_distance(
-            sid, exclude_other_estim=exclude_other_estim,
-            far_fraction=far_fraction, near_bins=near_bins,
-            bin_agg=bin_agg, smoothing=smoothing, corr_method=corr_method)
+        print(f"\n=== cluster size ({size_metric.key}) for session {sid} ===")
+        hd_by_session[sid] = csm.get_spec_cluster_sizes(
+            sid, size_metric, corr_method, exclude_other_estim)
 
     df[HALFDIST_COL] = [
         hd_by_session.get(s, {}).get(int(spec))
         for s, spec in zip(df['session_id'], df['estim_spec_id'])]
     n_scored = df[HALFDIST_COL].notna().sum()
-    print(f"\nBuilt half-distance table: {len(df)} specs across "
-          f"{df['session_id'].nunique()} sessions; {n_scored} have a half-distance")
+    print(f"\nBuilt cluster-size table ({size_metric.key}): {len(df)} specs across "
+          f"{df['session_id'].nunique()} sessions; {n_scored} have a cluster size")
     return df
 
 
@@ -1006,7 +1037,8 @@ def run_half_distance_vs_current(trial_types=None, *, start_session_id=None,
                                  far_fraction=DEFAULT_FAR_FRACTION,
                                  near_bins=DEFAULT_NEAR_BINS,
                                  bin_agg=DEFAULT_BIN_AGG, smoothing=DEFAULT_SMOOTHING,
-                                 aggregate_by='spec', by_polarity=True, save_dir=None):
+                                 aggregate_by='spec', by_polarity=True, save_dir=None,
+                                 cluster_size_metric=None):
     """Build the half-distance table and draw the grid (cols = trial types; rows =
     anodic/cathodic when by_polarity). bin_agg ('median'/'mean') and smoothing
     ('isotonic'/'none') control the noise-robustness of the half-distance estimate.
@@ -1024,17 +1056,18 @@ def run_half_distance_vs_current(trial_types=None, *, start_session_id=None,
         base_required_conditions=base_required_conditions,
         exclude_other_estim=exclude_other_estim, min_on_trials=min_on_trials,
         far_fraction=far_fraction, near_bins=near_bins,
-        bin_agg=bin_agg, smoothing=smoothing)
+        bin_agg=bin_agg, smoothing=smoothing, cluster_size_metric=cluster_size_metric)
     if len(df) == 0:
         print("Nothing to plot.")
         return df, pd.DataFrame()
 
     points = build_points(df, [HALFDIST_COL], aggregate_by)
-    out_path = (os.path.join(save_dir, f"corr_half_distance_vs_{_slug(X_COLUMN)}.png")
+    out_path = (os.path.join(save_dir, f"corr_half_distance_vs_{_slug(X_COLUMN)}"
+                                       f"{_size_file_tag(cluster_size_metric)}.png")
                 if save_dir else None)
     plot_metric_vs_current_by_trialtype(
         points, HALFDIST_COL,
-        y_label='corr half-distance (µm)',
+        y_label=_size_label(cluster_size_metric),
         title='How far high correlation spreads vs current spread',
         trial_types=trial_types, by_polarity=by_polarity,
         point_noun=aggregate_by, output_path=out_path)
@@ -1315,9 +1348,10 @@ def run_half_distance_effect_heatmap(trial_types=None, *, start_session_id=None,
                                      bin_agg=DEFAULT_BIN_AGG, smoothing=DEFAULT_SMOOTHING,
                                      aggregate_by='spec', by_polarity=True,
                                      mode=DEFAULT_HEATMAP_MODE, bandwidth=DEFAULT_HEATMAP_BW,
-                                     save_dir=None):
-    """Gaussian-smoothed effect heatmap over (current spread, correlation
-    half-distance), faceted by trial type × polarity. Returns (df, points_df)."""
+                                     save_dir=None, cluster_size_metric=None):
+    """Gaussian-smoothed effect heatmap over (current spread, cluster size — the
+    correlation half-distance by default), faceted by trial type × polarity. Returns
+    (df, points_df)."""
     if trial_types is None:
         trial_types = _discover_trial_types(start_session_id, exclude_session_ids)
     df = build_current_spread_halfdist_table(
@@ -1326,15 +1360,16 @@ def run_half_distance_effect_heatmap(trial_types=None, *, start_session_id=None,
         base_required_conditions=base_required_conditions,
         exclude_other_estim=exclude_other_estim, min_on_trials=min_on_trials,
         far_fraction=far_fraction, near_bins=near_bins,
-        bin_agg=bin_agg, smoothing=smoothing)
+        bin_agg=bin_agg, smoothing=smoothing, cluster_size_metric=cluster_size_metric)
     if len(df) == 0:
         print("Nothing to plot.")
         return df, pd.DataFrame()
     points = build_points(df, [HALFDIST_COL], aggregate_by)
-    out_path = (os.path.join(save_dir, f"corr_half_distance_heatmap_vs_{_slug(X_COLUMN)}.png")
+    out_path = (os.path.join(save_dir, f"corr_half_distance_heatmap_vs_{_slug(X_COLUMN)}"
+                                       f"{_size_file_tag(cluster_size_metric)}.png")
                 if save_dir else None)
     plot_effect_heatmap_by_trialtype(
-        points, HALFDIST_COL, y_label='corr half-distance (µm)',
+        points, HALFDIST_COL, y_label=_size_label(cluster_size_metric),
         title='Effect structure: current spread × correlation spread',
         trial_types=trial_types, by_polarity=by_polarity, mode=mode,
         bandwidth=bandwidth, point_noun=aggregate_by, output_path=out_path)
@@ -1505,8 +1540,10 @@ def compute_session_symmetry(session_id, *, exclude_other_estim=True,
                              near_bins=DEFAULT_NEAR_BINS, bin_agg=DEFAULT_BIN_AGG,
                              smoothing=DEFAULT_SMOOTHING,
                              geometry_correct=DEFAULT_SYM_GEOMETRY_CORRECT,
-                             min_side_channels=DEFAULT_SYM_MIN_SIDE):
-    """{estim_spec_id: {HALFDIST_COL, SYM_COL}} for one session. The half-distance
+                             min_side_channels=DEFAULT_SYM_MIN_SIDE,
+                             cluster_size_metric=None):
+    """{estim_spec_id: {HALFDIST_COL, SYM_COL}} for one session. HALFDIST_COL holds the
+    cluster size (cluster_size_metric; None = the shared config's metric). The half-distance
     sets the Gaussian scale λ for the symmetry offset, so both are computed here."""
     metrics, channels_with_data, coords = prepare_session_metrics(session_id)
     if metrics is None:
@@ -1516,14 +1553,14 @@ def compute_session_symmetry(session_id, *, exclude_other_estim=True,
         print(f"  {session_id}: no '{CORR_METRIC_NAME}' metric available; skipping")
         return {}
     pitch = _probe_pitch(coords)
+    size_metric = _size_metric(cluster_size_metric, far_fraction=far_fraction,
+                               near_bins=near_bins, bin_agg=bin_agg, smoothing=smoothing)
     estim_by_spec = fetch_active_estim_channels_by_spec(session_id)
     out = {}
     for spec_id, estim_channels in estim_by_spec.items():
-        hd = _half_distance_for_spec(
-            corr_metric, estim_channels, channels_with_data, coords,
-            exclude_other_estim=exclude_other_estim, pitch=pitch,
-            far_fraction=far_fraction, near_bins=near_bins,
-            bin_agg=bin_agg, smoothing=smoothing)
+        hd = size_metric.compute_for_spec(
+            corr_metric, estim_channels, channels_with_data, coords, pitch=pitch,
+            exclude_other_estim=exclude_other_estim)
         sym = _symmetry_offset_for_spec(
             corr_metric, estim_channels, channels_with_data, coords, hd,
             exclude_other_estim=exclude_other_estim,
@@ -1543,9 +1580,11 @@ def build_current_spread_symmetry_table(trial_types, *, start_session_id=None,
                                         bin_agg=DEFAULT_BIN_AGG,
                                         smoothing=DEFAULT_SMOOTHING,
                                         geometry_correct=DEFAULT_SYM_GEOMETRY_CORRECT,
-                                        min_side_channels=DEFAULT_SYM_MIN_SIDE):
-    """Per-(session, estim_spec, trial_type) table with current, effect, the corr
-    half-distance, and the symmetry offset. Returns the DataFrame."""
+                                        min_side_channels=DEFAULT_SYM_MIN_SIDE,
+                                        cluster_size_metric=None):
+    """Per-(session, estim_spec, trial_type) table with current, effect, the cluster
+    size (corr half-distance by default), and the symmetry offset. Returns the
+    DataFrame."""
     frames = []
     for tt in trial_types:
         rc = _rc_for_trial_type(base_required_conditions, tt)
@@ -1570,7 +1609,8 @@ def build_current_spread_symmetry_table(trial_types, *, start_session_id=None,
         by_session[sid] = compute_session_symmetry(
             sid, exclude_other_estim=exclude_other_estim, far_fraction=far_fraction,
             near_bins=near_bins, bin_agg=bin_agg, smoothing=smoothing,
-            geometry_correct=geometry_correct, min_side_channels=min_side_channels)
+            geometry_correct=geometry_correct, min_side_channels=min_side_channels,
+            cluster_size_metric=cluster_size_metric)
 
     for col in (HALFDIST_COL, SYM_COL):
         df[col] = [
@@ -1609,7 +1649,8 @@ def run_symmetry_vs_current(trial_types=None, *, start_session_id=None,
     y_label = 'corr symmetry offset (µm)  — 0 = centred'
     title = 'Tuning-region symmetry (centroid offset) vs current'
     kind = 'heatmap' if heatmap else 'scatter'
-    out_path = (os.path.join(save_dir, f"tuning_symmetry_{kind}_vs_{_slug(X_COLUMN)}.png")
+    out_path = (os.path.join(save_dir, f"tuning_symmetry_{kind}_vs_{_slug(X_COLUMN)}"
+                                       f"{_size_file_tag()}.png")
                 if save_dir else None)
     if heatmap:
         plot_effect_heatmap_by_trialtype(
@@ -1703,8 +1744,10 @@ def compute_session_corr_in_half_distance(session_id, *, exclude_other_estim=Tru
                                           far_fraction=DEFAULT_FAR_FRACTION,
                                           near_bins=DEFAULT_NEAR_BINS,
                                           bin_agg=DEFAULT_BIN_AGG,
-                                          smoothing=DEFAULT_SMOOTHING):
-    """{estim_spec_id: {HALFDIST_COL, CORRINHALF_COL}} for one session. The
+                                          smoothing=DEFAULT_SMOOTHING,
+                                          cluster_size_metric=None):
+    """{estim_spec_id: {HALFDIST_COL, CORRINHALF_COL}} for one session. HALFDIST_COL
+    holds the cluster size (cluster_size_metric; None = the shared config's metric). The
     half-distance sets the radius, so both are computed in one pass."""
     metrics, channels_with_data, coords = prepare_session_metrics(session_id)
     if metrics is None:
@@ -1714,14 +1757,14 @@ def compute_session_corr_in_half_distance(session_id, *, exclude_other_estim=Tru
         print(f"  {session_id}: no '{CORR_METRIC_NAME}' metric available; skipping")
         return {}
     pitch = _probe_pitch(coords)
+    size_metric = _size_metric(cluster_size_metric, far_fraction=far_fraction,
+                               near_bins=near_bins, bin_agg=bin_agg, smoothing=smoothing)
     estim_by_spec = fetch_active_estim_channels_by_spec(session_id)
     out = {}
     for spec_id, estim_channels in estim_by_spec.items():
-        hd = _half_distance_for_spec(
-            corr_metric, estim_channels, channels_with_data, coords,
-            exclude_other_estim=exclude_other_estim, pitch=pitch,
-            far_fraction=far_fraction, near_bins=near_bins,
-            bin_agg=bin_agg, smoothing=smoothing)
+        hd = size_metric.compute_for_spec(
+            corr_metric, estim_channels, channels_with_data, coords, pitch=pitch,
+            exclude_other_estim=exclude_other_estim)
         ch = _mean_corr_within_for_spec(
             corr_metric, estim_channels, channels_with_data, coords, hd,
             exclude_other_estim=exclude_other_estim, agg=bin_agg)
@@ -1738,7 +1781,8 @@ def build_current_spread_corrinhalf_table(trial_types, *, start_session_id=None,
                                           far_fraction=DEFAULT_FAR_FRACTION,
                                           near_bins=DEFAULT_NEAR_BINS,
                                           bin_agg=DEFAULT_BIN_AGG,
-                                          smoothing=DEFAULT_SMOOTHING):
+                                          smoothing=DEFAULT_SMOOTHING,
+                                          cluster_size_metric=None):
     """Per-(session, estim_spec, trial_type) table with current, effect, the corr
     half-distance, and the correlation strength within it. Returns the DataFrame."""
     frames = []
@@ -1764,7 +1808,8 @@ def build_current_spread_corrinhalf_table(trial_types, *, start_session_id=None,
         print(f"\n=== corr-within-half-distance for session {sid} ===")
         by_session[sid] = compute_session_corr_in_half_distance(
             sid, exclude_other_estim=exclude_other_estim, far_fraction=far_fraction,
-            near_bins=near_bins, bin_agg=bin_agg, smoothing=smoothing)
+            near_bins=near_bins, bin_agg=bin_agg, smoothing=smoothing,
+            cluster_size_metric=cluster_size_metric)
 
     for col in (HALFDIST_COL, CORRINHALF_COL):
         df[col] = [
@@ -1803,7 +1848,8 @@ def run_corr_in_half_distance(trial_types=None, *, start_session_id=None,
     y_label = 'mean corr within half-distance'
     title = 'Correlation strength within its half-distance vs current'
     kind = 'heatmap' if heatmap else 'scatter'
-    out_path = (os.path.join(save_dir, f"corr_in_halfdist_{kind}_vs_{_slug(X_COLUMN)}.png")
+    out_path = (os.path.join(save_dir, f"corr_in_halfdist_{kind}_vs_{_slug(X_COLUMN)}"
+                                       f"{_size_file_tag()}.png")
                 if save_dir else None)
     if heatmap:
         plot_effect_heatmap_by_trialtype(
@@ -1875,8 +1921,11 @@ def compute_session_spec_metrics(session_id, *, exclude_other_estim=True,
                                  near_bins=DEFAULT_NEAR_BINS, bin_agg=DEFAULT_BIN_AGG,
                                  smoothing=DEFAULT_SMOOTHING,
                                  geometry_correct=DEFAULT_SYM_GEOMETRY_CORRECT,
-                                 min_side_channels=DEFAULT_SYM_MIN_SIDE):
+                                 min_side_channels=DEFAULT_SYM_MIN_SIDE,
+                                 cluster_size_metric=None):
     """{estim_spec_id: {HALFDIST_COL, SYM_COL, CORRINHALF_COL}} for one session —
+    HALFDIST_COL holds the cluster size (cluster_size_metric; None = the shared
+    config's metric), which also sets the symmetry scale and corr-in-half radius —
     every single-Y spec metric in one pass (they share the correlation matrix and
     the half-distance, so computing them together is far cheaper than separately)."""
     metrics, channels_with_data, coords = prepare_session_metrics(session_id)
@@ -1887,14 +1936,14 @@ def compute_session_spec_metrics(session_id, *, exclude_other_estim=True,
         print(f"  {session_id}: no '{CORR_METRIC_NAME}' metric available; skipping")
         return {}
     pitch = _probe_pitch(coords)
+    size_metric = _size_metric(cluster_size_metric, far_fraction=far_fraction,
+                               near_bins=near_bins, bin_agg=bin_agg, smoothing=smoothing)
     estim_by_spec = fetch_active_estim_channels_by_spec(session_id)
     out = {}
     for spec_id, estim_channels in estim_by_spec.items():
-        hd = _half_distance_for_spec(
-            corr_metric, estim_channels, channels_with_data, coords,
-            exclude_other_estim=exclude_other_estim, pitch=pitch,
-            far_fraction=far_fraction, near_bins=near_bins,
-            bin_agg=bin_agg, smoothing=smoothing)
+        hd = size_metric.compute_for_spec(
+            corr_metric, estim_channels, channels_with_data, coords, pitch=pitch,
+            exclude_other_estim=exclude_other_estim)
         sym = _symmetry_offset_for_spec(
             corr_metric, estim_channels, channels_with_data, coords, hd,
             exclude_other_estim=exclude_other_estim,
@@ -1909,9 +1958,11 @@ def compute_session_spec_metrics(session_id, *, exclude_other_estim=True,
 def build_spec_metric_table(trial_types, *, start_session_id=None,
                             exclude_session_ids=None, effect_metric=COMPARISON_METRIC,
                             base_required_conditions=None, exclude_other_estim=True,
-                            min_on_trials=COMPARISON_MIN_ON_TRIALS):
+                            min_on_trials=COMPARISON_MIN_ON_TRIALS,
+                            cluster_size_metric=None):
     """Per-(session, estim_spec, trial_type) table with current, effect, and every
-    single-Y spec metric (half-distance, symmetry, corr-in-half)."""
+    single-Y spec metric (cluster size — corr half-distance by default —, symmetry,
+    corr-in-half)."""
     frames = []
     for tt in trial_types:
         rc = _rc_for_trial_type(base_required_conditions, tt)
@@ -1934,7 +1985,8 @@ def build_spec_metric_table(trial_types, *, start_session_id=None,
     for sid in sorted(df['session_id'].unique().tolist()):
         print(f"\n=== spec metrics for session {sid} ===")
         by_session[sid] = compute_session_spec_metrics(
-            sid, exclude_other_estim=exclude_other_estim)
+            sid, exclude_other_estim=exclude_other_estim,
+            cluster_size_metric=cluster_size_metric)
     for col in (HALFDIST_COL, SYM_COL, CORRINHALF_COL):
         df[col] = [
             (by_session.get(s, {}).get(int(spec), {}) or {}).get(col)
@@ -1987,8 +2039,11 @@ def run_spec_metrics(trial_types=None, *, y_metrics=Y_METRIC_SELECTION,
         x_label = X_LABELS.get(x_key, x_key)
         for key in y_metrics:
             col, label = Y_METRICS[key]
+            if key == 'half_distance':
+                label = _size_label()   # whichever cluster-size metric is configured
             title = _Y_METRIC_TITLES.get(key, label)
-            out_path = (os.path.join(save_dir, f"{key}_{kind}_vs_{_slug(x_key)}.png")
+            out_path = (os.path.join(save_dir, f"{key}_{kind}_vs_{_slug(x_key)}"
+                                                  f"{_size_file_tag()}.png")
                         if save_dir else None)
             print(f"\n### y='{key}' vs x='{x_key}' ({kind}) ###")
             if heatmap:
@@ -3423,6 +3478,23 @@ EFFECT_X_AXES = {
                   xlim=RATIO_XLIM),
 }
 
+
+
+def effect_x_axis(x_key, cluster_size_metric=None):
+    """EFFECT_X_AXES[x_key] (a copy) with the cluster-size / ratio labels of
+    cluster_size_metric (None = the shared config's). The ratio's fixed RATIO_XLIM
+    was chosen for the half-distance, so other metrics auto-fit it."""
+    cfg = dict(EFFECT_X_AXES[x_key])
+    m = _size_metric(cluster_size_metric)
+    if x_key == 'half_distance':
+        cfg.update(label=m.label, title=m.short, short=m.short)
+    elif x_key == 'ratio':
+        cfg.update(label=csm.ratio_label(m), title=f'current : {m.short} ratio')
+        if m.name != 'half_distance':
+            cfg['xlim'] = None
+    return cfg
+
+
 # The plots: key -> (family, y mode, extra plot kwargs). Each (X-axis, plot) pair
 # is its own figure, saved as <plot>_vs_<x-axis>.png.
 EFFECT_PLOTS = {
@@ -3459,10 +3531,13 @@ def prepare_effect_points(trial_types=None, *, start_session_id=None,
                           min_on_trials=COMPARISON_MIN_ON_TRIALS,
                           far_fraction=DEFAULT_FAR_FRACTION, near_bins=DEFAULT_NEAR_BINS,
                           bin_agg=DEFAULT_BIN_AGG, smoothing=DEFAULT_SMOOTHING,
-                          aggregate_by='spec', corr_method='spearman'):
-    """The (cached) half-distance table as plotting points with every X-axis column
-    (current_per_second, corr half-distance, their ratio) and the effect z-score
-    attached. Returns (trial_types, df, points); points is empty if nothing matched."""
+                          aggregate_by='spec', corr_method='spearman',
+                          cluster_size_metric=None):
+    """The (cached) cluster-size table as plotting points with every X-axis column
+    (current_per_second, cluster size in HALFDIST_COL, their ratio) and the effect
+    z-score attached. cluster_size_metric: a cluster_size_metrics name (None = the
+    shared config's COMPARISON_CLUSTER_SIZE_METRIC). Returns (trial_types, df,
+    points); points is empty if nothing matched."""
     if trial_types is None:
         trial_types = _discover_trial_types(start_session_id, exclude_session_ids)
     df = build_current_spread_halfdist_table(
@@ -3471,7 +3546,8 @@ def prepare_effect_points(trial_types=None, *, start_session_id=None,
         base_required_conditions=base_required_conditions,
         exclude_other_estim=exclude_other_estim, min_on_trials=min_on_trials,
         far_fraction=far_fraction, near_bins=near_bins,
-        bin_agg=bin_agg, smoothing=smoothing, corr_method=corr_method)
+        bin_agg=bin_agg, smoothing=smoothing, corr_method=corr_method,
+        cluster_size_metric=cluster_size_metric)
     if len(df) == 0:
         return trial_types, df, pd.DataFrame()
     points = build_points(df, [HALFDIST_COL], aggregate_by)
@@ -3526,7 +3602,8 @@ def draw_effect_vs_spread(points, x_key, plot_key, *, trial_types, onoff_null=No
                           show_null_band=RATIO_RATE_SHOW_NULL_BAND,
                           bootstrap=RATIO_RATE_BOOTSTRAP, n_boot=RATIO_RATE_N_BOOT,
                           boot_cluster=RATIO_RATE_BOOT_CLUSTER, alternative=None,
-                          xlim='default', log_x=False, output_path=None):
+                          xlim='default', log_x=False, output_path=None,
+                          cluster_size_metric=None):
     """Draw ONE (X-axis, plot) figure — keys of EFFECT_X_AXES / EFFECT_PLOTS — from a
     prepare_effect_points table and return it (not shown). onoff_null /
     onoff_null_z are the raw-effect / z-scale ON/OFF null draws a smoothed plot's
@@ -3538,7 +3615,7 @@ def draw_effect_vs_spread(points, x_key, plot_key, *, trial_types, onoff_null=No
     log_x=True analyses x on a log10 scale: the fit, the smoothing (bandwidth in
     log units) and the tests all use log10(x), ticks are labelled in the original
     units, and specs with x <= 0 are dropped. A limit <= 0 falls back to auto."""
-    ax_cfg = dict(EFFECT_X_AXES[x_key])
+    ax_cfg = effect_x_axis(x_key, cluster_size_metric)
     if xlim != 'default':
         ax_cfg['xlim'] = xlim
     if log_x:
@@ -3610,7 +3687,7 @@ def run_effect_vs_spread(x_axes=EFFECT_X_SELECTION, plots=EFFECT_PLOT_SELECTION,
                          show_null_band=RATIO_RATE_SHOW_NULL_BAND,
                          bootstrap=RATIO_RATE_BOOTSTRAP, n_boot=RATIO_RATE_N_BOOT,
                          boot_cluster=RATIO_RATE_BOOT_CLUSTER, log_x=False,
-                         save_dir=None, show=True):
+                         save_dir=None, show=True, cluster_size_metric=None):
     """Draw every (X-axis in x_axes) × (plot in plots) figure — keys of
     EFFECT_X_AXES / EFFECT_PLOTS — from ONE points table. The ON/OFF null draws
     are built once too (raw-effect scale only if a non-z smoothed plot is asked
@@ -3626,7 +3703,8 @@ def run_effect_vs_spread(x_axes=EFFECT_X_SELECTION, plots=EFFECT_PLOT_SELECTION,
         base_required_conditions=base_required_conditions,
         exclude_other_estim=exclude_other_estim, min_on_trials=min_on_trials,
         far_fraction=far_fraction, near_bins=near_bins, bin_agg=bin_agg,
-        smoothing=smoothing, aggregate_by=aggregate_by)
+        smoothing=smoothing, aggregate_by=aggregate_by,
+        cluster_size_metric=cluster_size_metric)
     print(f"[config] EFFECT vs SPREAD  x_axes={list(x_axes)}  plots={list(plots)}  "
           f"trial_types={trial_types}  effect_metric={effect_metric}  "
           f"min_on={min_on_trials}  point={aggregate_by}  by_polarity={by_polarity}  "
@@ -3657,9 +3735,11 @@ def run_effect_vs_spread(x_axes=EFFECT_X_SELECTION, plots=EFFECT_PLOT_SELECTION,
             draw_effect_vs_spread(
                 points, x_key, plot_key, onoff_null=onoff_null,
                 onoff_null_z=onoff_null_z,
-                log_x=log_x,
+                log_x=log_x, cluster_size_metric=cluster_size_metric,
                 output_path=(os.path.join(
-                    save_dir, f"{plot_key}_vs_{'log_' if log_x else ''}{x_key}.png")
+                    save_dir, f"{plot_key}_vs_{'log_' if log_x else ''}{x_key}"
+                              f"{_size_file_tag(cluster_size_metric) if x_key != 'current' else ''}"
+                              ".png")
                     if save_dir else None),
                 **settings)
     if show:

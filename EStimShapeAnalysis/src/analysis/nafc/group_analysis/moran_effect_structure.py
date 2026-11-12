@@ -56,6 +56,7 @@ sys.path.insert(0, str(Path(__file__).parents[3]))
 
 from src.analysis.nafc.group_analysis.plot_current_spread_vs_tuning import (
     build_spec_metric_table, build_points, HALFDIST_COL, X_LABELS, _slug,
+    _size_label, _size_file_tag,
 )
 from src.analysis.nafc.group_analysis.analyze_estim_isolation_effect import (
     COMPARISON_METRIC,
@@ -483,14 +484,14 @@ def run_moran_test(trial_types=None, *, x_col='current_per_second', y_col=HALFDI
             print(board.to_string(index=False))
 
     x_label = X_LABELS.get(x_col, x_col)
-    out_path = (os.path.join(save_dir, f"morans_i_effect_structure_vs_{_slug(x_col)}.png")
+    out_path = (os.path.join(save_dir, f"morans_i_effect_structure_vs_{_slug(x_col)}{_size_file_tag()}.png")
                 if save_dir else None)
     plot_moran_results(results, x_label=x_label,
-                       y_label='corr half-distance (µm)', bandwidth=bandwidth,
+                       y_label=_size_label(), bandwidth=bandwidth,
                        output_path=out_path)
-    lisa_path = (os.path.join(save_dir, f"lisa_effect_clusters_vs_{_slug(x_col)}.png")
+    lisa_path = (os.path.join(save_dir, f"lisa_effect_clusters_vs_{_slug(x_col)}{_size_file_tag()}.png")
                  if save_dir else None)
-    plot_lisa_maps(results, x_label=x_label, y_label='corr half-distance (µm)',
+    plot_lisa_maps(results, x_label=x_label, y_label=_size_label(),
                    bandwidth=bandwidth, output_path=lisa_path)
     return board, results
 

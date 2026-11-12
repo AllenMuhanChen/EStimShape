@@ -57,6 +57,7 @@ from scipy import stats as sp_stats
 sys.path.insert(0, str(Path(__file__).parents[3]))
 
 from clat.util.connection import Connection
+from src.analysis.nafc.group_analysis import cluster_size_metrics as csm
 from src.analysis.nafc.group_analysis.analyze_estim_by_condition import (
     METRIC_PCT_HYPOTHESIZED, METRIC_PCT_HYP_VS_DELTA,
     _DEFAULT_BEHAVIORAL_CONDITIONS, _DEFAULT_ESTIM_CONDITIONS,
@@ -359,7 +360,7 @@ def _filter_label(trial_types):
 
 
 def _with_filter_suffix(save_path, trial_types, exclude_ratio_ranges=None,
-                        merge_behavioral=False):
+                        merge_behavioral=False, cluster_size_metric=None):
     """Append the active filters to a filename, e.g.
     avg_estim.png -> avg_estim__HypothesizedShape+DeltaShape__xratio8-inf.png
     (unchanged when no filter is set)."""
@@ -372,30 +373,31 @@ def _with_filter_suffix(save_path, trial_types, exclude_ratio_ranges=None,
         def b(v):
             return ("inf" if v > 0 else "-inf") if np.isinf(v) else f"{v:g}"
         root += "__xratio" + "_".join(f"{b(lo)}-{b(hi)}" for lo, hi in ranges)
+        root += csm.metric_suffix(cluster_size_metric)   # '' for the default metric
     if merge_behavioral:
         root += "__perspec"
     return root + ext
 
 
-def _in_excluded_ratio(session_id, cond_dict, ranges):
+def _in_excluded_ratio(session_id, cond_dict, ranges, cluster_size_metric=None):
     """True if the condition's spec ratio falls in any excluded range (inclusive).
     Conditions without a ratio (no spec, or missing current / half-distance) are kept."""
     spec = cond_dict.get('estim_spec_id')
     if spec is None or (isinstance(spec, float) and np.isnan(spec)):
         return False
-    ratio = get_spec_ratios(session_id).get(int(spec))
+    ratio = get_spec_ratios(session_id, cluster_size_metric).get(int(spec))
     if ratio is None:
         return False
     return any(lo <= ratio <= hi for lo, hi in ranges)
 
 
 def _save_figure(fig, save_path, trial_types=None, exclude_ratio_ranges=None,
-                 merge_behavioral=False):
+                 merge_behavioral=False, cluster_size_metric=None):
     """Save fig as PNG + SVG, with the active filters in the filename."""
     if not save_path:
         return
     save_path = _with_filter_suffix(save_path, trial_types, exclude_ratio_ranges,
-                                    merge_behavioral)
+                                    merge_behavioral, cluster_size_metric)
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, bbox_inches="tight", dpi=150)
     fig.savefig(os.path.splitext(save_path)[0] + ".svg", bbox_inches="tight")
@@ -406,7 +408,7 @@ def collect_session_rows(exclude_session_ids=None, start_session_id=None,
                          algorithm_label='none', metric=METRIC_PCT_HYPOTHESIZED,
                          alternative='greater', min_trials=DEFAULT_MIN_TRIALS,
                          condition_filter=None, trial_types=None,
-                         exclude_ratio_ranges=None):
+                         exclude_ratio_ranges=None, cluster_size_metric=None):
     """Build each session's pooled table and run its one-sided Fisher's exact test.
 
     ``condition_filter(session_id, cond_dict) -> bool`` restricts which conditions
@@ -414,7 +416,9 @@ def collect_session_rows(exclude_session_ids=None, start_session_id=None,
     ``trial_types``: None (all) or trial-type names to keep, e.g.
     ('Hypothesized Shape', 'Delta Shape').
     ``exclude_ratio_ranges``: None or [(lo, hi), ...] — drop conditions whose spec's
-    current : half-distance ratio lies in any range (inclusive; None = open end).
+    current : cluster-size ratio lies in any range (inclusive; None = open end).
+    ``cluster_size_metric``: how the ratio's cluster size is measured — a name from
+    cluster_size_metrics.CLUSTER_SIZE_METRICS (None = 'half_distance').
     Both are applied on top of condition_filter."""
     if alternative not in ALTERNATIVES:
         raise ValueError(f"alternative must be one of {ALTERNATIVES}, got {alternative!r}")
@@ -427,7 +431,8 @@ def collect_session_rows(exclude_session_ids=None, start_session_id=None,
         def condition_filter(sid, cond):
             if trial_types is not None and cond.get('trial_type') not in trial_types:
                 return False
-            if ranges is not None and _in_excluded_ratio(sid, cond, ranges):
+            if ranges is not None and _in_excluded_ratio(sid, cond, ranges,
+                                                         cluster_size_metric):
                 return False
             return base_filter is None or base_filter(sid, cond)
 
@@ -589,6 +594,7 @@ def plot_condition_effect_histogram(exclude_session_ids=None, start_session_id=N
                                     alternative='greater', min_trials=DEFAULT_MIN_TRIALS,
                                     bin_width=None, studentize=False,
                                     trial_types=None, exclude_ratio_ranges=None,
+                                    cluster_size_metric=None,
                                     merge_behavioral=False, stats_method=STATS_TTEST,
                                     save_path=None):
     """
@@ -617,7 +623,8 @@ def plot_condition_effect_histogram(exclude_session_ids=None, start_session_id=N
     """
     rows = collect_session_rows(exclude_session_ids, start_session_id, algorithm_label,
                                 metric, alternative, min_trials, trial_types=trial_types,
-                                exclude_ratio_ranges=exclude_ratio_ranges)
+                                exclude_ratio_ranges=exclude_ratio_ranges,
+                                cluster_size_metric=cluster_size_metric)
     if not rows:
         print("No data to plot.")
         return None
@@ -635,7 +642,8 @@ def plot_condition_effect_histogram(exclude_session_ids=None, start_session_id=N
                  fontweight="bold")
     fig.tight_layout()
 
-    _save_figure(fig, save_path, trial_types, exclude_ratio_ranges, merge_behavioral)
+    _save_figure(fig, save_path, trial_types, exclude_ratio_ranges, merge_behavioral,
+                 cluster_size_metric)
 
     plt.show()
     return fig
@@ -645,12 +653,14 @@ def plot_condition_effect_histogram(exclude_session_ids=None, start_session_id=N
 # Estim rules from the current : half-distance regressions
 # ---------------------------------------------------------------------------
 #
-# ratio = current_per_second / corr half-distance  ((µA·Hz)/µm), per estim spec,
-# computed exactly as in plot_current_spread_vs_tuning (same half-distance defaults).
+# ratio = current_per_second / cluster size  ((µA·Hz)/µm), per estim spec. The cluster
+# size comes from cluster_size_metrics (default 'half_distance': the corr half-distance,
+# exactly as in plot_current_spread_vs_tuning). The ranges / centers below were chosen
+# for the half-distance; another metric puts the ratio on a different scale.
 # A condition is "within the rules" when its trial type has a rule and its spec's
 # ratio falls in that range (inclusive). Trial types without a rule (Removed Trial,
 # Coherence, ...) are left out of BOTH histograms, as are conditions whose spec has
-# no ratio (missing current or half-distance).
+# no ratio (missing current or cluster size).
 ESTIM_RULES = {
     'Hypothesized Shape': (2.0, 4.0),
     'Delta Shape':        (0.0, 4.0),
@@ -673,48 +683,29 @@ RULE_MODES = (RULE_MODE_RANGE, RULE_MODE_CLOSEST)
 RULE_IN  = 'in'
 RULE_OUT = 'out'
 
-_SPEC_RATIO_CACHE = {}
+def get_spec_ratios(session_id, cluster_size_metric=None):
+    """{estim_spec_id: current_per_second / cluster size} for one session (None where
+    either piece is missing). cluster_size_metric: a name from
+    cluster_size_metrics.CLUSTER_SIZE_METRICS (None = 'half_distance', Spearman, the
+    original behaviour). Cached per session and metric (in cluster_size_metrics)."""
+    return csm.get_spec_ratios(session_id, cluster_size_metric)
 
 
-def get_spec_ratios(session_id):
-    """{estim_spec_id: current_per_second / corr half-distance} for one session
-    (None where either piece is missing). Cached per session."""
-    if session_id in _SPEC_RATIO_CACHE:
-        return _SPEC_RATIO_CACHE[session_id]
-
-    # Heavy modules (probe geometry, tuning metrics) — import only when needed.
-    from src.analysis.nafc.group_analysis.analyze_estim_isolation_effect import (
-        _fetch_current_per_second)
-    from src.analysis.nafc.group_analysis.plot_current_spread_vs_tuning import (
-        compute_session_half_distance)
-
-    half_dist = compute_session_half_distance(session_id)
-    cps = _fetch_current_per_second([(session_id, spec) for spec in half_dist])
-    ratios = {}
-    for spec, hd in half_dist.items():
-        c = cps.get((session_id, int(spec)))
-        ok = (hd is not None and c is not None and np.isfinite(hd) and np.isfinite(c)
-              and hd > 0)
-        ratios[int(spec)] = float(c) / float(hd) if ok else None
-    _SPEC_RATIO_CACHE[session_id] = ratios
-    return ratios
-
-
-def _condition_ratio(session_id, cond_dict):
+def _condition_ratio(session_id, cond_dict, cluster_size_metric=None):
     """The condition's spec ratio, or None (no spec, or missing current / half-distance)."""
     spec = cond_dict.get('estim_spec_id')
     if spec is None or (isinstance(spec, float) and np.isnan(spec)):
         return None
-    return get_spec_ratios(session_id).get(int(spec))
+    return get_spec_ratios(session_id, cluster_size_metric).get(int(spec))
 
 
-def classify_estim_rule(session_id, cond_dict, rules=ESTIM_RULES):
+def classify_estim_rule(session_id, cond_dict, rules=ESTIM_RULES, cluster_size_metric=None):
     """RULE_IN / RULE_OUT for a condition, or None if it is excluded from both
     (trial type has no rule, or the spec has no ratio)."""
     rng = rules.get(cond_dict.get('trial_type'))
     if rng is None:
         return None
-    ratio = _condition_ratio(session_id, cond_dict)
+    ratio = _condition_ratio(session_id, cond_dict, cluster_size_metric)
     if ratio is None:
         return None
     lo, hi = rng
@@ -736,10 +727,11 @@ def compute_closest_thresholds(centers=ESTIM_DISTANCE_CENTERS, fraction=DISTANCE
     """
     if not 0 < fraction <= 1:
         raise ValueError(f"fraction must be in (0, 1], got {fraction}")
+    size_metric = collect_kwargs.get('cluster_size_metric')
 
     def has_center_and_ratio(sid, cond):
         return (cond.get('trial_type') in centers
-                and _condition_ratio(sid, cond) is not None)
+                and _condition_ratio(sid, cond, size_metric) is not None)
 
     print("\n===== Ranking conditions by distance from center =====")
     rows = collect_session_rows(condition_filter=has_center_and_ratio, **collect_kwargs)
@@ -754,7 +746,7 @@ def compute_closest_thresholds(centers=ESTIM_DISTANCE_CENTERS, fraction=DISTANCE
                     continue
                 seen.add(key)
             tt = c['cond_dict']['trial_type']
-            ratio = _condition_ratio(d['session_id'], c['cond_dict'])
+            ratio = _condition_ratio(d['session_id'], c['cond_dict'], size_metric)
             distances[tt].append(abs(ratio - centers[tt]))
     noun = _unit_noun(merge_behavioral)
 
@@ -772,13 +764,13 @@ def compute_closest_thresholds(centers=ESTIM_DISTANCE_CENTERS, fraction=DISTANCE
     return thresholds
 
 
-def classify_closest(session_id, cond_dict, centers, thresholds):
+def classify_closest(session_id, cond_dict, centers, thresholds, cluster_size_metric=None):
     """RULE_IN if the condition is within its trial type's closest-fraction distance,
     RULE_OUT otherwise, None if it has no center / threshold / ratio."""
     tt = cond_dict.get('trial_type')
     if tt not in centers or tt not in thresholds:
         return None
-    ratio = _condition_ratio(session_id, cond_dict)
+    ratio = _condition_ratio(session_id, cond_dict, cluster_size_metric)
     if ratio is None:
         return None
     return RULE_IN if abs(ratio - centers[tt]) <= thresholds[tt] else RULE_OUT
@@ -797,7 +789,8 @@ def plot_estim_rule_histograms(exclude_session_ids=None, start_session_id=None,
                                centers=ESTIM_DISTANCE_CENTERS,
                                fraction=DISTANCE_RULE_FRACTION, merge_behavioral=False,
                                stats_method=STATS_TTEST, save_path=None,
-                               condition_set_names=None, individual_plots=True):
+                               condition_set_names=None, individual_plots=True,
+                               cluster_size_metric=None):
     """
     Per-condition effect histograms split by the estim rules, stacked on a shared
     x-axis (and shared bins / y-axis) for direct comparison:
@@ -826,6 +819,9 @@ def plot_estim_rule_histograms(exclude_session_ids=None, start_session_id=None,
                     conditions) are ranked. Adds __perspec to the filename.
     individual_plots : True -> after the stacked figure, one figure per half (same
                     bins and x-axis), saved with __top / __bottom added to the name.
+    cluster_size_metric : how the ratio's cluster size is measured, a name from
+                    cluster_size_metrics.CLUSTER_SIZE_METRICS (None = 'half_distance').
+                    A non-default metric is added to the filename.
     condition_set_names : None, or (top name, bottom name) — save the conditions in
                     each histogram as a named condition set (estim_condition_sets),
                     replacing any set of that name, for other scripts / the condition
@@ -837,7 +833,12 @@ def plot_estim_rule_histograms(exclude_session_ids=None, start_session_id=None,
     common = dict(exclude_session_ids=exclude_session_ids, start_session_id=start_session_id,
                   algorithm_label=algorithm_label, metric=metric, alternative=alternative,
                   min_trials=min_trials, trial_types=trial_types,
-                  exclude_ratio_ranges=exclude_ratio_ranges)
+                  exclude_ratio_ranges=exclude_ratio_ranges,
+                  cluster_size_metric=cluster_size_metric)
+    if save_path and not _normalize_ratio_ranges(exclude_ratio_ranges):
+        # the split always depends on the metric (with ranges, _save_figure adds it)
+        root, ext = os.path.splitext(save_path)
+        save_path = root + csm.metric_suffix(cluster_size_metric) + ext
 
     if rule_mode == RULE_MODE_CLOSEST:
         thresholds = compute_closest_thresholds(centers, fraction,
@@ -845,7 +846,7 @@ def plot_estim_rule_histograms(exclude_session_ids=None, start_session_id=None,
         pct = f"{100 * fraction:g}%"
 
         def classify(sid, cond):
-            return classify_closest(sid, cond, centers, thresholds)
+            return classify_closest(sid, cond, centers, thresholds, cluster_size_metric)
         groups = [(RULE_IN,  f"Top {pct} by EStim Parameter Fitness", "#d9534f"),
                   (RULE_OUT, f"Bottom {100 - 100 * fraction:g}% by EStim Parameter Fitness",
                    "#7f7f7f")]
@@ -857,7 +858,7 @@ def plot_estim_rule_histograms(exclude_session_ids=None, start_session_id=None,
             save_path = f"{root}__closest{100 * fraction:g}{ext}"
     else:
         def classify(sid, cond):
-            return classify_estim_rule(sid, cond, rules)
+            return classify_estim_rule(sid, cond, rules, cluster_size_metric)
         groups = [(RULE_IN,  "Within estim rules",  "#d9534f"),
                   (RULE_OUT, "Outside estim rules", "#7f7f7f")]
         rule_text = f"Rules: {_describe_rules(rules)}"
@@ -887,6 +888,8 @@ def plot_estim_rule_histograms(exclude_session_ids=None, start_session_id=None,
     if condition_set_names is not None:
         _save_rule_condition_sets(condition_set_names, groups, members, rule_text,
                                   dict(common, rule_mode=rule_mode, rules=rules,
+                                       cluster_size_metric=csm.resolve_metric(
+                                           cluster_size_metric).key,
                                        centers=centers, fraction=fraction,
                                        merge_behavioral=merge_behavioral))
 
@@ -912,7 +915,8 @@ def plot_estim_rule_histograms(exclude_session_ids=None, start_session_id=None,
                  fontsize=10, color="#444444")
     fig.tight_layout()
 
-    _save_figure(fig, save_path, trial_types, exclude_ratio_ranges, merge_behavioral)
+    _save_figure(fig, save_path, trial_types, exclude_ratio_ranges, merge_behavioral,
+                 cluster_size_metric)
 
     if individual_plots:
         for (key, label, color), part in zip(groups, ("top", "bottom")):
@@ -930,7 +934,7 @@ def plot_estim_rule_histograms(exclude_session_ids=None, start_session_id=None,
             if save_path:
                 root, ext = os.path.splitext(save_path)
                 _save_figure(fig_one, f"{root}__{part}{ext}", trial_types,
-                             exclude_ratio_ranges, merge_behavioral)
+                             exclude_ratio_ranges, merge_behavioral, cluster_size_metric)
 
     plt.show()
     return fig
@@ -952,7 +956,8 @@ def plot_avg_estim_per_experiment(exclude_session_ids=None, start_session_id=Non
                                   alternative='greater', min_trials=DEFAULT_MIN_TRIALS,
                                   save_path=None, show_n=True,
                                   x_spacing=1.0, width_per_exp=1.5, trial_types=None,
-                                  exclude_ratio_ranges=None, stats_method=STATS_TTEST):
+                                  exclude_ratio_ranges=None, stats_method=STATS_TTEST,
+                                  cluster_size_metric=None):
     """
     exclude_session_ids : optional iterable of session_ids to drop.
     start_session_id    : only include sessions with session_id >= this value.
@@ -968,7 +973,8 @@ def plot_avg_estim_per_experiment(exclude_session_ids=None, start_session_id=Non
     """
     rows = collect_session_rows(exclude_session_ids, start_session_id, algorithm_label,
                                 metric, alternative, min_trials, trial_types=trial_types,
-                                exclude_ratio_ranges=exclude_ratio_ranges)
+                                exclude_ratio_ranges=exclude_ratio_ranges,
+                                cluster_size_metric=cluster_size_metric)
     if not rows:
         print("No data to plot.")
         return None
@@ -1038,7 +1044,8 @@ def plot_avg_estim_per_experiment(exclude_session_ids=None, start_session_id=Non
 
     fig.tight_layout()
 
-    _save_figure(fig, save_path, trial_types, exclude_ratio_ranges)
+    _save_figure(fig, save_path, trial_types, exclude_ratio_ranges,
+                 cluster_size_metric=cluster_size_metric)
 
     plt.show()
     return fig
@@ -1055,7 +1062,12 @@ def main():
     # trial_types = ['Hypothesized Shape']
     # trial_types = ['Hypothesized Shape', 'Delta Shape']
     trial_types = ['Delta Shape']
-    # current : half-distance ratio ranges to drop from EVERY plot (inclusive; None =
+    # How cluster size is measured for the current : cluster-size ratio used by the
+    # ratio exclusions and the rule split (cluster_size_metrics.CLUSTER_SIZE_METRICS):
+    # 'half_distance' (corr half-distance) or 'rho_extent' (fixed-ρ contiguous extent).
+    # A non-default metric is added to each filename that depends on it.
+    cluster_size_metric = 'half_distance'
+    # current : cluster-size ratio ranges to drop from EVERY plot (inclusive; None =
     # open end); also appended to each filename, e.g. ..._histogram__xratio8-inf.png
     exclude_ratio_ranges = [(8, None)]
     # exclude_ratio_ranges = [(8, None)]          # drop ratio >= 8
@@ -1095,12 +1107,13 @@ def main():
         studentize=studentize,        # True -> x-axis in z = effect / chance SD
         trial_types=trial_types,
         exclude_ratio_ranges=exclude_ratio_ranges,
+        cluster_size_metric=cluster_size_metric,
         merge_behavioral=merge_behavioral,
         stats_method=stats_method,
         save_path="/home/connorlab/Documents/plots/across_experiments/avg_estim_condition_histogram.png",
     )
 
-    # Same histogram, split by the current : half-distance estim rules (ESTIM_RULES).
+    # Same histogram, split by the current : cluster-size estim rules (ESTIM_RULES).
 
     plot_estim_rule_histograms(
         exclude_session_ids=exclude_session_ids,
@@ -1114,6 +1127,7 @@ def main():
         studentize=studentize,        # True -> x-axis in z = effect / chance SD
         trial_types=trial_types,
         exclude_ratio_ranges=exclude_ratio_ranges,
+        cluster_size_metric=cluster_size_metric,
         rule_mode=rule_mode,
         merge_behavioral=merge_behavioral,
         stats_method=stats_method,
@@ -1136,6 +1150,7 @@ def main():
     #     width_per_exp=1.0,
     #     trial_types=trial_types,
     #     exclude_ratio_ranges=exclude_ratio_ranges,
+    #     cluster_size_metric=cluster_size_metric,
     #     stats_method=stats_method,
     # )
 

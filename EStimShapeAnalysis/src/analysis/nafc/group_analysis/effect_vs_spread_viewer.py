@@ -94,13 +94,15 @@ def _wrap_title(title, width=62):
 
 class EffectVsSpreadViewer(QMainWindow):
     def __init__(self, points, trial_types, null_config,
-                 min_trials=cs.COMPARISON_MIN_ON_TRIALS):
+                 min_trials=cs.COMPARISON_MIN_ON_TRIALS, cluster_size_metric=None):
         """points / trial_types from cs.prepare_effect_points (build it with a low
         min_on_trials so the Min-trials control can go below the default);
         null_config = the table kwargs build_onoff_null_draws needs (start/exclude
         sessions, effect metric, required conditions); min_trials = the starting
-        ON-and-OFF trial threshold."""
+        ON-and-OFF trial threshold; cluster_size_metric = the cluster_size_metrics name
+        the points were built with (None = the shared config's), for axis labels."""
         super().__init__()
+        self.cluster_size_metric = cluster_size_metric
         self.points = points
         self.trial_types = trial_types
         self.null_config = null_config
@@ -108,7 +110,10 @@ class EffectVsSpreadViewer(QMainWindow):
         self._z_null_cache = {}
         self.setWindowTitle("Estim effect vs current spread")
 
-        self.x_box = self._combo([c[0] for c in X_CHOICES])
+        size_short = cs._size_metric(cluster_size_metric).short
+        self.x_box = self._combo([c[0].replace('corr half-distance', size_short)
+                                  .replace('half-distance', size_short)
+                                  for c in X_CHOICES])
         self.y_box = self._combo([c[0] for c in Y_CHOICES])
         self.method_box = self._combo([c[0] for c in METHOD_CHOICES])
         self.test_box = self._combo([c[0] for c in TEST_CHOICES])
@@ -241,7 +246,8 @@ class EffectVsSpreadViewer(QMainWindow):
 
     # -- x-range / trial filter -------------------------------------------------
     def _x_col(self):
-        return cs.EFFECT_X_AXES[X_CHOICES[self.x_box.currentIndex()][1]]['col']
+        return cs.effect_x_axis(X_CHOICES[self.x_box.currentIndex()][1],
+                                self.cluster_size_metric)['col']
 
     def _reset_xrange(self, *_):
         """On an X-axis (or log) switch, load that axis's default limits: its
@@ -249,7 +255,7 @@ class EffectVsSpreadViewer(QMainWindow):
         starts at <= 0 — else 'auto' with the boxes pre-filled from the data's
         range as a starting point for editing."""
         x_key = X_CHOICES[self.x_box.currentIndex()][1]
-        default = cs.EFFECT_X_AXES[x_key]['xlim']
+        default = cs.effect_x_axis(x_key, self.cluster_size_metric)['xlim']
         x = pd.to_numeric(self.points[self._x_col()], errors='coerce')
         if self.xlog_box.isChecked():
             x = x[x > 0]
@@ -362,7 +368,8 @@ class EffectVsSpreadViewer(QMainWindow):
                     pts, x_key, plot_key, trial_types=self.trial_types,
                     onoff_null=onoff_null, onoff_null_z=onoff_null_z,
                     by_polarity=by_polarity, bw_frac=bw, perm_test=perm_test,
-                    n_perm=n_perm, alternative=alternative, xlim=xlim, log_x=log_x)
+                    n_perm=n_perm, alternative=alternative, xlim=xlim, log_x=log_x,
+                    cluster_size_metric=self.cluster_size_metric)
             except Exception as exc:  # keep the viewer alive; show what failed
                 QApplication.restoreOverrideCursor()
                 traceback.print_exc()
@@ -514,6 +521,11 @@ class EffectVsSpreadViewer(QMainWindow):
 def main_viewer():
     """Build the effect points once with the shared COMPARISON_* config, then open
     the viewer."""
+    # How cluster size is measured (cluster_size_metrics.CLUSTER_SIZE_METRICS):
+    # 'half_distance' (corr half-distance) or 'rho_extent' (fixed-ρ contiguous extent).
+    # None = the shared COMPARISON_CLUSTER_SIZE_METRIC.
+    cluster_size_metric = None
+
     config = cs._comparison_config_kwargs()
     config.pop('save_dir')
     config.pop('by_polarity')  # a viewer control
@@ -521,8 +533,9 @@ def main_viewer():
     # (to ON and OFF trials alike), starting at the configured value
     min_trials = config.pop('min_on_trials')
     config['min_on_trials'] = 0
-    print("Loading data (first run reads the DB and computes half-distances)…")
-    trial_types, _, points = cs.prepare_effect_points(**config)
+    print("Loading data (first run reads the DB and computes cluster sizes)…")
+    trial_types, _, points = cs.prepare_effect_points(
+        **config, cluster_size_metric=cluster_size_metric)
     if len(points) == 0:
         print("Nothing to plot.")
         return
@@ -530,7 +543,8 @@ def main_viewer():
                                           'effect_metric', 'base_required_conditions')}
     app = QApplication.instance() or QApplication(sys.argv)
     viewer = EffectVsSpreadViewer(points, trial_types, null_config,
-                                  min_trials=min_trials)
+                                  min_trials=min_trials,
+                                  cluster_size_metric=cluster_size_metric)
     viewer.resize(1700, 1000)
     viewer.show()
     app.exec_()

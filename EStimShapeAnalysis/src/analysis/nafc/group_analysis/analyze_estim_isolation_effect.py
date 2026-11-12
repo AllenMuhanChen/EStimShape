@@ -764,6 +764,12 @@ COMPARISON_MIN_ON_TRIALS = 5
 COMPARISON_MIN_OFF_TRIALS = 5
 COMPARISON_ABS_EFFECT = False          # relate metrics to |effect| (effect strength)
 COMPARISON_SAVE_DIR = "/home/connorlab/Documents/plots/across_experiments/"
+# How cluster size is measured for every current-spread analysis that uses the shared
+# COMPARISON_* config (plot_current_spread_vs_tuning mains, effect_vs_spread_viewer,
+# cluster_size_distributions, mixed_effects_structure, moran_effect_structure): a name
+# from cluster_size_metrics.CLUSTER_SIZE_METRICS — 'half_distance' (corr half-distance)
+# or 'rho_extent' (fixed-ρ contiguous extent around the estim channels).
+COMPARISON_CLUSTER_SIZE_METRIC = 'half_distance'
 # Split the whole analysis by trial_type. None = single pass using
 # COMPARISON_REQUIRED_CONDITIONS as-is; [] = auto-discover the trial types present;
 # or an explicit list, e.g. ['Hypothesized Shape', 'Random Shape'].

@@ -4,14 +4,15 @@ EStim effect vs EStim parameter fitness, every qualifying condition across sessi
 Conditions, effects and filters are exactly those of avg_estim_per_experiment
 (same parameters at the top of main()): every condition with >= min_trials EStim ON
 and OFF trials, effect = % ON − % OFF against its own OFF baseline (or the
-two-proportion z with studentize), optional trial-type filter, current : half-distance
+two-proportion z with studentize), optional trial-type filter, current : cluster-size
 ratio exclusions, and merge_behavioral (one value per session × trial type × spec).
 The ratio exclusions use the ratios computed with corr_method below.
 
 Parameter fitness, per condition:
-    ratio   = current_per_second / corr half-distance of its estim spec, the
-              half-distance from Spearman or Pearson channel correlations (corr_method;
-              Spearman is what avg_estim_per_experiment.get_spec_ratios uses)
+    ratio   = current_per_second / cluster size of its estim spec, the cluster size
+              from cluster_size_metric (corr half-distance by default, see
+              cluster_size_metrics) on Spearman or Pearson channel correlations
+              (corr_method)
     fitness = 1 / (1 + |ratio − center|),  center from ESTIM_DISTANCE_CENTERS
               (Hypothesized Shape 4, Delta Shape 0)
 so 1 = at the center and it falls toward 0 with distance. Conditions whose trial type
@@ -40,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).parents[3]))
 
 from src.analysis.nafc.group_analysis.analyze_estim_by_condition import (
     METRIC_PCT_HYP_VS_DELTA)
+from src.analysis.nafc.group_analysis import cluster_size_metrics as csm
 from src.analysis.nafc.group_analysis.avg_estim_per_experiment import (
     ESTIM_DISTANCE_CENTERS, _condition_arrays, _effect_axis_label, _normalize_ratio_ranges,
     collect_session_rows)
@@ -50,32 +52,27 @@ SINGLE_COLOR = "#2c7fb8"   # color_by='none'
 COLOR_BY = ("trial type", "none")
 CORR_METHODS = ("spearman", "pearson")
 
-_RATIO_CACHE = {}
+def spec_ratios(session_id, corr_method="spearman", cluster_size_metric=None):
+    """{estim_spec_id: current_per_second / cluster size, or None}, the cluster size from
+    cluster_size_metric (cluster_size_metrics; None = corr half-distance) on corr_method
+    channel correlations. Cached per session, metric and method. A session that fails
+    is printed and gets no ratios."""
+    try:
+        return csm.get_spec_ratios(session_id, cluster_size_metric, corr_method)
+    except Exception as exc:
+        print(f"  {session_id}: ratios failed ({type(exc).__name__}: {exc}); skipped")
+        return {}
 
 
-def spec_ratios(session_id, corr_method="spearman"):
-    """{estim_spec_id: current_per_second / corr half-distance, or None}, with the
-    half-distance from corr_method channel correlations. Cached per session and method.
-    A session whose half-distance fails is printed and gets no ratios."""
-    key = (session_id, corr_method)
-    if key not in _RATIO_CACHE:
-        from src.analysis.nafc.group_analysis.estim_condition_table import _fetch_spread
-        spread = _fetch_spread([session_id], corr_method=corr_method)
-        _RATIO_CACHE[key] = {int(r.estim_spec_id): (None if r.ratio is None or pd.isna(r.ratio)
-                                                    else float(r.ratio))
-                             for r in spread.itertuples(index=False)}
-    return _RATIO_CACHE[key]
-
-
-def condition_ratio(session_id, cond_dict, corr_method="spearman"):
-    """The condition's spec ratio, or None (no spec, or missing current / half-distance)."""
+def condition_ratio(session_id, cond_dict, corr_method="spearman", cluster_size_metric=None):
+    """The condition's spec ratio, or None (no spec, or missing current / cluster size)."""
     spec = cond_dict.get('estim_spec_id')
     if spec is None or (isinstance(spec, float) and np.isnan(spec)):
         return None
-    return spec_ratios(session_id, corr_method).get(int(spec))
+    return spec_ratios(session_id, corr_method, cluster_size_metric).get(int(spec))
 
 
-def ratio_exclusion_filter(ranges, corr_method="spearman"):
+def ratio_exclusion_filter(ranges, corr_method="spearman", cluster_size_metric=None):
     """condition_filter for collect_session_rows dropping conditions whose ratio lies in
     any range (inclusive), as avg_estim's exclude_ratio_ranges but with corr_method
     ratios. Conditions without a ratio are kept. None when there is nothing to exclude."""
@@ -84,37 +81,40 @@ def ratio_exclusion_filter(ranges, corr_method="spearman"):
         return None
 
     def keep(session_id, cond_dict):
-        ratio = condition_ratio(session_id, cond_dict, corr_method)
+        ratio = condition_ratio(session_id, cond_dict, corr_method, cluster_size_metric)
         return ratio is None or not any(lo <= ratio <= hi for lo, hi in ranges)
     return keep
 
 
 def condition_fitness(session_id, cond_dict, corr_method="spearman",
-                      centers=ESTIM_DISTANCE_CENTERS):
+                      centers=ESTIM_DISTANCE_CENTERS, cluster_size_metric=None):
     """1 / (1 + |ratio − center|), or None (no center for the trial type, or no ratio)."""
     center = centers.get(cond_dict.get('trial_type'))
     if center is None:
         return None
-    ratio = condition_ratio(session_id, cond_dict, corr_method)
+    ratio = condition_ratio(session_id, cond_dict, corr_method, cluster_size_metric)
     if ratio is None:
         return None
     return 1.0 / (1.0 + abs(ratio - center))
 
 
-def build_points(rows, studentize=False, merge_behavioral=False, corr_method="spearman"):
+def build_points(rows, studentize=False, merge_behavioral=False, corr_method="spearman",
+                 cluster_size_metric=None):
     """One row per condition (or per spec with merge_behavioral) with a fitness:
     session_id, trial_type, estim_spec_id, ratio, fitness, effect. Also returns how many
     units had no fitness."""
     arrays = _condition_arrays(rows, studentize=studentize, merge_behavioral=merge_behavioral)
     points, n_missing = [], 0
     for (sid, cond), effect in zip(arrays['keys'], arrays['effects']):
-        fitness = condition_fitness(sid, cond, corr_method)
+        fitness = condition_fitness(sid, cond, corr_method,
+                                    cluster_size_metric=cluster_size_metric)
         if fitness is None:
             n_missing += 1
             continue
         points.append({'session_id': sid, 'trial_type': cond.get('trial_type'),
                        'estim_spec_id': cond.get('estim_spec_id'),
-                       'ratio': condition_ratio(sid, cond, corr_method), 'fitness': fitness,
+                       'ratio': condition_ratio(sid, cond, corr_method, cluster_size_metric),
+                       'fitness': fitness,
                        'effect': float(effect),
                        'conditions': json.dumps(cond, default=str)})
     return pd.DataFrame(points), n_missing
@@ -221,7 +221,10 @@ def main():
     min_trials = 5
 
     # --- This plot ---
-    corr_method = "pearson"  # half-distance from "spearman" or "pearson" channel correlations
+    corr_method = "pearson"  # cluster size from "spearman" or "pearson" channel correlations
+    # How cluster size is measured for the ratio (cluster_size_metrics.CLUSTER_SIZE_METRICS):
+    # 'half_distance' (corr half-distance) or 'rho_extent' (fixed-ρ contiguous extent).
+    cluster_size_metric = 'half_distance'
     color_by = "trial type"   # "trial type" or "none" (all dots one color)
     fit_line = True           # least-squares line + stats box beside the plot
     show_plots = True
@@ -231,16 +234,18 @@ def main():
         raise ValueError(f"color_by must be one of {COLOR_BY}, got {color_by!r}")
     if corr_method not in CORR_METHODS:
         raise ValueError(f"corr_method must be one of {CORR_METHODS}, got {corr_method!r}")
+    csm.resolve_metric(cluster_size_metric)   # fail loudly on a typo before any DB work
     # Ratio exclusions done here so they use the same corr_method ratios as the fitness.
     rows = collect_session_rows(exclude_session_ids, start_session_id, algorithm_label,
                                 metric, min_trials=min_trials, trial_types=trial_types,
-                                condition_filter=ratio_exclusion_filter(exclude_ratio_ranges,
-                                                                        corr_method))
+                                condition_filter=ratio_exclusion_filter(
+                                    exclude_ratio_ranges, corr_method, cluster_size_metric))
     if not rows:
         raise RuntimeError("No sessions with qualifying conditions.")
     points, n_missing = build_points(rows, studentize=studentize,
                                      merge_behavioral=merge_behavioral,
-                                     corr_method=corr_method)
+                                     corr_method=corr_method,
+                                     cluster_size_metric=cluster_size_metric)
     if points.empty:
         raise RuntimeError(f"None of the {n_missing} conditions has a parameter fitness "
                            "(needs a trial type in ESTIM_DISTANCE_CENTERS and a ratio).")
@@ -264,7 +269,9 @@ def main():
                    'start_session_id': start_session_id, 'algorithm_label': algorithm_label,
                    'trial_types': trial_types, 'exclude_ratio_ranges': exclude_ratio_ranges,
                    'merge_behavioral': merge_behavioral, 'studentize': studentize,
-                   'min_trials': min_trials, 'corr_method': corr_method, 'color_by': color_by, 'fit_line': fit_line,
+                   'min_trials': min_trials, 'corr_method': corr_method,
+                   'cluster_size_metric': csm.resolve_metric(cluster_size_metric).key,
+                   'color_by': color_by, 'fit_line': fit_line,
                    'centers': ESTIM_DISTANCE_CENTERS, 'n_points': len(points),
                    'n_without_fitness': n_missing,
                    'sessions': sorted(points['session_id'].unique().tolist())},

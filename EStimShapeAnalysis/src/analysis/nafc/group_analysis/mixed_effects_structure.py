@@ -48,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).parents[3]))
 
 from src.analysis.nafc.group_analysis.plot_current_spread_vs_tuning import (
     build_spec_metric_table, build_points, HALFDIST_COL, X_LABELS, _slug,
+    _size_label, _size_file_tag,
 )
 from src.analysis.nafc.group_analysis.analyze_estim_isolation_effect import (
     COMPARISON_METRIC,
@@ -287,9 +288,9 @@ def run_group_structure_test(trial_types=None, *, x_col='current_per_second',
     x_label = X_LABELS.get(x_col, x_col)
     out_path = None
     if save_dir:
-        out_path = os.path.join(save_dir, f"group_structure_surfaces_vs_{_slug(x_col)}.png")
+        out_path = os.path.join(save_dir, f"group_structure_surfaces_vs_{_slug(x_col)}{_size_file_tag()}.png")
     plot_group_surfaces(results, x_label=x_label,
-                        y_label='corr half-distance (µm)', output_path=out_path)
+                        y_label=_size_label(), output_path=out_path)
     return results
 
 

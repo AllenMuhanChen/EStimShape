@@ -14,9 +14,9 @@ expands that dict into columns and joins on, per (session, estim spec):
   - pulse timing: pulse_period_us / pulse_rate_hz (true time between pulses: level
     trigger -> refractory + trigger delay, edge trigger -> pulse train period) and
     total_current_per_pulse (a1 × num_channels)
-  - current spread (optional, slower): current_per_second, the correlation
-    half-distance and their ratio, computed exactly as in
-    plot_current_spread_vs_tuning / avg_estim_per_experiment
+  - current spread (optional, slower): current_per_second and, for every
+    cluster-size metric in cluster_size_metrics (correlation half-distance,
+    ρ extent, ...), the size and the current : size ratio — see spread_columns
   - session-level metrics from EStimShapeSessionData (lineage_score,
     avg_distance_scaled_correlation), if present
 Keys already present in a row's condition dict (older rows) are kept as stored.
@@ -60,6 +60,8 @@ SPEC_PARAM_COLUMNS = ('shape', 'polarity', 'd1', 'd2', 'dp', 'a2',
                       'maintain_amp_settle_during_pulse_train',
                       'enable_charge_recovery', 'post_stim_charge_recovery_on',
                       'post_stim_charge_recovery_off')
+# current spread columns of the default metric; every other cluster-size metric adds
+# its own '<name>_um' / 'ratio_<name>' pair (spread_columns)
 SPREAD_COLUMNS = ('current_per_second', 'corr_half_distance_um', 'ratio')
 SESSION_METRIC_COLUMNS = ('lineage_score', 'avg_distance_scaled_correlation')
 
@@ -110,30 +112,39 @@ def _fetch_spec_params(session_ids):
     return out
 
 
-def _fetch_spread(session_ids, corr_method='spearman'):
-    """DataFrame keyed (session_id, estim_spec_id) with current_per_second, the
-    correlation half-distance and their ratio. Sessions that fail are skipped.
-    corr_method: 'spearman' | 'pearson' for the half-distance's channel correlations."""
+def spread_columns(metric_name):
+    """(size column, ratio column) of one cluster-size metric in the table. The
+    original half-distance keeps its old names (corr_half_distance_um, ratio)."""
+    if metric_name == 'half_distance':
+        return 'corr_half_distance_um', 'ratio'
+    return f'{metric_name}_um', f'ratio_{metric_name}'
+
+
+def _fetch_spread(session_ids, corr_method='spearman', metrics=None):
+    """DataFrame keyed (session_id, estim_spec_id) with current_per_second and, for
+    every cluster-size metric (cluster_size_metrics.CLUSTER_SIZE_METRICS, or the names
+    in `metrics`), its size and current : size ratio — see spread_columns for the
+    column names. Sessions that fail are skipped. corr_method: 'spearman' | 'pearson'
+    for the channel correlations the sizes are built from."""
     # heavy modules (probe geometry, tuning metrics): import only when asked for
-    from src.analysis.nafc.group_analysis.analyze_estim_isolation_effect import (
-        _fetch_current_per_second)
-    from src.analysis.nafc.group_analysis.plot_current_spread_vs_tuning import (
-        HALFDIST_COL, compute_session_half_distance)
-    rows = []
+    from src.analysis.nafc.group_analysis import cluster_size_metrics as csm
+    names = list(metrics) if metrics else list(csm.CLUSTER_SIZE_METRICS)
+    cols = ['current_per_second'] + [c for n in names for c in spread_columns(n)]
+    rows = {}
     for sid in session_ids:
         try:
-            half_dist = compute_session_half_distance(sid, corr_method=corr_method)
-            cps = _fetch_current_per_second([(sid, spec) for spec in half_dist])
+            spread = {n: csm.get_spec_spread(sid, n, corr_method) for n in names}
         except Exception as exc:
             print(f"  {sid}: current spread failed ({type(exc).__name__}: {exc}); skipped")
             continue
-        for spec, hd in half_dist.items():
-            c = cps.get((sid, int(spec)))
-            ok = hd is not None and c is not None and hd > 0
-            rows.append({'session_id': sid, 'estim_spec_id': int(spec),
-                         'current_per_second': c, HALFDIST_COL: hd,
-                         'ratio': float(c) / float(hd) if ok else None})
-    return pd.DataFrame(rows, columns=['session_id', 'estim_spec_id', *SPREAD_COLUMNS])
+        for n, by_spec in spread.items():
+            size_col, ratio_col = spread_columns(n)
+            for spec, (c, size, ratio) in by_spec.items():
+                row = rows.setdefault((sid, int(spec)), {
+                    'session_id': sid, 'estim_spec_id': int(spec),
+                    'current_per_second': c})
+                row[size_col], row[ratio_col] = size, ratio
+    return pd.DataFrame(list(rows.values()), columns=['session_id', 'estim_spec_id', *cols])
 
 
 def _fetch_session_metrics():
@@ -181,7 +192,7 @@ def load_condition_table(algorithm_label='none', metric=METRIC_PCT_HYPOTHESIZED,
     if 'estim_spec_id' in df.columns:
         df = _join_fill(df, _fetch_spec_params(sessions), ['session_id', 'estim_spec_id'])
         if with_spread:
-            print("Computing current spread (half-distance) per session…")
+            print("Computing current spread (cluster sizes) per session…")
             df = _join_fill(df, _fetch_spread(sessions), ['session_id', 'estim_spec_id'])
         df = _add_pulse_timing(df)
     df = _join_fill(df, _fetch_session_metrics(), ['session_id'])

@@ -25,7 +25,9 @@ EStim parameter fitness (higher = fitter, 1 = best), from the distance used by
 avg_estim_per_experiment's 'closest' rule:
   fitness  = 1 / (1 + distance)          in (0, 1]; same ranking as the distance
   distance = |ratio - center|
-  ratio   = current_per_second / correlation half-distance  ((µA·Hz) / µm), per spec
+  ratio   = current_per_second / cluster size  ((µA·Hz) / µm), per spec; the cluster
+            size metric is picked in the panel (cluster_size_metrics; default the
+            correlation half-distance below)
   center  = ESTIM_DISTANCE_CENTERS[condition's trial type]
             (Hypothesized Shape 4.0, Delta Shape 0.0)
   - current_per_second = a1 × active channels × pulse rate (estim_hyperparameters)
@@ -33,7 +35,7 @@ avg_estim_per_experiment's 'closest' rule:
     correlation falls halfway from its near-field level to its far-field
     baseline (plot_current_spread_vs_tuning.compute_session_half_distance),
     with Spearman or Pearson correlations ("Correlation").
-  The ratio comes from estim_condition_table._fetch_spread (same numbers as
+  The ratio comes from cluster_size_metrics.get_spec_ratios (same numbers as
   avg_estim_per_experiment.get_spec_ratios). Conditions whose trial type has
   no center, or whose spec has no ratio, are left out of the scatter (count
   in the status bar, with the Spearman correlation of effect vs fitness).
@@ -52,9 +54,11 @@ import numpy as np
 import pandas as pd
 
 from src.analysis.ga.explorer.explorer_module import FigureModule, Param
+from src.analysis.nafc.group_analysis.cluster_size_metrics import CLUSTER_SIZE_METRICS
 
 METRICS = ["pct_hyp_vs_delta", "pct_hypothesized"]
 CORR_METHODS = ["spearman", "pearson"]
+CLUSTER_SIZE_METRIC_NAMES = list(CLUSTER_SIZE_METRICS)  # 'half_distance', 'rho_extent', ...
 FITNESS_LABEL = "EStim parameter fitness"
 PANEL_SIZE = (6.0, 4.6)  # inches per plot
 # Fitness scatter dot color per trial type (others fall back to FALLBACK_COLORS).
@@ -129,16 +133,14 @@ def condition_effects(session_id, algorithm_label, metric, min_trials, studentiz
             np.asarray(raws))
 
 
-def spec_ratios(session, corr_method):
-    """{estim_spec_id: current_per_second / half-distance, or None}, cached
-    per session (the half-distance needs the session's channel responses)."""
+def spec_ratios(session, corr_method, cluster_size_metric="half_distance"):
+    """{estim_spec_id: current_per_second / cluster size, or None}, cached per session
+    (the cluster size needs the session's channel responses). cluster_size_metric is a
+    name from cluster_size_metrics.CLUSTER_SIZE_METRICS."""
     def load():
-        from src.analysis.nafc.group_analysis.estim_condition_table import _fetch_spread
-        spread = _fetch_spread([session.session_id], corr_method=corr_method)
-        return {int(r.estim_spec_id): (None if r.ratio is None or pd.isna(r.ratio)
-                                       else float(r.ratio))
-                for r in spread.itertuples(index=False)}
-    return session.get_or_load(("estim_spec_ratio", corr_method), load)
+        from src.analysis.nafc.group_analysis import cluster_size_metrics as csm
+        return csm.get_spec_ratios(session.session_id, cluster_size_metric, corr_method)
+    return session.get_or_load(("estim_spec_ratio", corr_method, cluster_size_metric), load)
 
 
 def id_colors(n):
@@ -201,21 +203,22 @@ def condition_fitness(cond, ratios, centers):
     return None if ratio is None else 1.0 / (1.0 + abs(ratio - center))
 
 
-def spec_fitness_reasons(session, corr_method):
+def spec_fitness_reasons(session, corr_method, cluster_size_metric="half_distance"):
     """{estim_spec_id: why that spec has no current / half-distance ratio}, and
     under key None a reason that applies to the whole session. Cached per
     session; only asked for when some condition has no fitness."""
     def load():
         try:
-            return _diagnose_spec_ratios(session.session_id, corr_method)
+            return _diagnose_spec_ratios(session.session_id, corr_method,
+                                         cluster_size_metric)
         except Exception as exc:
             return {None: f"working out why failed ({type(exc).__name__}: {exc})"}
-    return session.get_or_load(("fitness_reasons", corr_method), load)
+    return session.get_or_load(("fitness_reasons", corr_method, cluster_size_metric), load)
 
 
-def _diagnose_spec_ratios(session_id, corr_method):
-    """Retrace _fetch_spread step by step (compute_session_half_distance, then
-    current per second) and keep, per spec, the first step that fails."""
+def _diagnose_spec_ratios(session_id, corr_method, cluster_size_metric="half_distance"):
+    """Retrace the ratio step by step (cluster size, then current per second) and
+    keep, per spec, the first step that fails."""
     from clat.util.connection import Connection
     from src.analysis.channel_data_loaders import ChannelResponseVectorLoader
     from src.analysis.nafc.group_analysis import plot_current_spread_vs_tuning as spread
@@ -239,6 +242,14 @@ def _diagnose_spec_ratios(session_id, corr_method):
         return {None: f"no '{spread.CORR_METRIC_NAME}' correlation built from the "
                       "response vectors"}
     pitch = spread._probe_pitch(coords)
+    if cluster_size_metric != "half_distance":
+        from src.analysis.nafc.group_analysis import cluster_size_metrics as csm
+        sizes = csm.get_spec_cluster_sizes(session_id, cluster_size_metric, corr_method)
+        short = csm.resolve_metric(cluster_size_metric).short
+        return {int(spec): ((f"no {short} for the EStim channels"
+                             if sizes.get(int(spec)) is None else None)
+                            or _current_reason(session_id, spec))
+                for spec in fetch_active_estim_channels_by_spec(session_id)}
     return {int(spec): (_half_distance_reason(spread, corr_metric, chans, with_data,
                                               coords, pitch)
                         or _current_reason(session_id, spec))
@@ -354,9 +365,14 @@ class EStimSummaryModule(FigureModule):
 
             Param("sec_fit", "Effect vs parameter fitness", "header", None),
             Param("show_fitness", "Show", "bool", True, live=True),
-            Param("corr_method", "Half-distance correlation", "choice", "spearman",
+            Param("cluster_size_metric", "Cluster size", "choice", "half_distance",
+                  choices=CLUSTER_SIZE_METRIC_NAMES,
+                  tooltip="How the cluster size in the current : cluster-size ratio is "
+                          "measured (cluster_size_metrics): half_distance = corr "
+                          "half-distance, rho_extent = fixed-ρ contiguous extent."),
+            Param("corr_method", "Cluster size correlation", "choice", "spearman",
                   choices=CORR_METHODS,
-                  tooltip="Channel correlation used for the half-distance in the "
+                  tooltip="Channel correlation used for the cluster size in the "
                           "parameter fitness."),
             Param("fit_line", "Regression line", "bool", True, live=True,
                   tooltip="Least-squares line of effect on fitness, over all dots, "
@@ -468,14 +484,17 @@ class EStimSummaryModule(FigureModule):
             ESTIM_DISTANCE_CENTERS
 
         try:
-            ratios = spec_ratios(session, values["corr_method"])
+            ratios = spec_ratios(session, values["corr_method"],
+                                 values.get("cluster_size_metric", "half_distance"))
         except Exception as exc:
             return {"error": f"Fitness failed: {type(exc).__name__}: {exc}"}
         x = np.array([np.nan if (f := condition_fitness(c, ratios, ESTIM_DISTANCE_CENTERS))
                       is None else f for c in conds], dtype=float)
         keep = np.isfinite(x)
         out = {"n_missing": int((~keep).sum()), "n_total": int(len(x)),
-               "corr_method": values["corr_method"], "fit": None, "rho": None,
+               "corr_method": values["corr_method"],
+               "cluster_size_metric": values.get("cluster_size_metric", "half_distance"),
+               "fit": None, "rho": None,
                "order": list(ESTIM_DISTANCE_CENTERS)}
         if out["n_missing"]:
             out["reasons"] = self._missing_reasons(session, values, conds, keep, ratios,
@@ -496,10 +515,13 @@ class EStimSummaryModule(FigureModule):
     def _missing_reasons(session, values, conds, keep, ratios, centers):
         """Grouped reasons the conditions without a fitness have none; one line per
         condition goes to the console."""
-        spec_reasons = lambda: spec_fitness_reasons(session, values["corr_method"])
+        spec_reasons = lambda: spec_fitness_reasons(
+            session, values["corr_method"],
+            values.get("cluster_size_metric", "half_distance"))
         reasons = []
         print(f"[estim summary] {session.session_id}: conditions without a parameter "
-              f"fitness ({values['corr_method']} half-distance):")
+              f"fitness ({values['corr_method']} "
+              f"{values.get('cluster_size_metric', 'half_distance')}):")
         for cond, k in zip(conds, keep):
             if k:
                 continue
@@ -555,7 +577,7 @@ class EStimSummaryModule(FigureModule):
         return (f"fitness: {len(x)} conditions{stats}"
                 + (f", {d['n_missing']} without a fitness left out: {d['reasons']}"
                    if d["n_missing"] else "")
-                + f", half-distance from {d['corr_method']}")
+                + f", {d['cluster_size_metric']} from {d['corr_method']}")
 
     @staticmethod
     def _draw_fit_box(ax, d):
