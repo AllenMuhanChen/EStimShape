@@ -217,7 +217,7 @@ def main():
     trial_types = ['Delta Shape']                    # None = all, e.g. ['Hypothesized Shape', 'Delta Shape']
     exclude_ratio_ranges = [(8, None)]    # drop ratio >= 8; None = keep all
     merge_behavioral = True               # one dot per (session, trial type, spec)
-    studentize = False                  # True -> effect in z (two-proportion z-score)
+    studentize = True                  # True -> effect in z (two-proportion z-score)
     min_trials = 5
 
     # --- This plot ---

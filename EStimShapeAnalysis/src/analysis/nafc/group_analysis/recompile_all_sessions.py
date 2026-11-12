@@ -127,7 +127,8 @@ def run_full_pipeline(
 def main():
     # Edit this list to target specific sessions; leave as None to process
     # every session already present in EStimShapeTrials.
-    session_ids = None
+    # session_ids = ["260624_0", "260622_0", "260619_0", "260702_0"]
+    session_ids = ["260630_0"]
 
     run_full_pipeline(
         session_ids=session_ids,
