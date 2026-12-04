@@ -18,6 +18,7 @@ public class FixTrainRandImage extends FixTrainDrawable<Coordinates2D> {
     /** texture of the current image, reloaded only when the image changes */
     private TranslatableResizableImages images;
     private String loadedImgPath;
+    private boolean warnedNoImages = false;
 
     public FixTrainRandImage(File directory, Coordinates2D defaultDimensions) {
         this.localDirectory = directory;
@@ -34,8 +35,14 @@ public class FixTrainRandImage extends FixTrainDrawable<Coordinates2D> {
     public void draw(Context context) {
         String imgPath = randImageSpec.getCurrentImgPath();
         if (imgPath == null) {
-            throw new IllegalStateException("FixTrain: no images (.png/.jpg/.jpeg/.bmp) found in "
-                    + randImageSpec.getDirectory() + " (fixtrain.image_directory)");
+            // no images on this computer: draw nothing (switch to the square with A/D in the console)
+            if (!warnedNoImages) {
+                System.err.println("FixTrain WARNING: no images (.png/.jpg/.jpeg/.bmp) found in "
+                        + randImageSpec.getDirectory() + " (fixtrain.image_directory). "
+                        + "Nothing is drawn for the image target; switch to the square with A/D.");
+                warnedNoImages = true;
+            }
+            return;
         }
         if (!imgPath.equals(loadedImgPath)) {
             if (images != null) {
@@ -71,8 +78,8 @@ public class FixTrainRandImage extends FixTrainDrawable<Coordinates2D> {
     @Override
     public void nextDrawable() {
         File randImage = RandImageFetcher.fetchRandImage(randImageSpec.getDirectory());
-        // null if the directory is missing or has no images on this computer (e.g. the console's);
-        // draw() fails loudly if that happens on the experiment computer
+        // null if the directory is missing or has no images on this computer;
+        // draw() then draws nothing and prints a warning
         this.randImageSpec.setCurrentImgPath(randImage == null ? null : randImage.getAbsolutePath());
     }
 
