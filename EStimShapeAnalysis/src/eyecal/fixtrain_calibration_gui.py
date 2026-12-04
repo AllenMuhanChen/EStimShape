@@ -40,6 +40,7 @@ from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from matplotlib import colormaps
+from matplotlib.colors import to_rgba
 
 from src.eyecal.fixtrain_eye_data import (EYE_IDS, Calibration, EyeData, FixTrainDb, fit_calibration,
                                           load_eye_data, load_sessions)
@@ -183,6 +184,11 @@ class FixTrainCalibrationWindow(QMainWindow):
         b.clicked.connect(self._clear_all_centroids)
         row.addWidget(b)
         c.addLayout(row)
+
+        self.shade_by_time = QCheckBox("Shade by time: light = start of window, full colour = end")
+        self.shade_by_time.setChecked(True)
+        self.shade_by_time.stateChanged.connect(self._redraw)
+        c.addWidget(self.shade_by_time)
 
         self.show_current = QCheckBox("Show where the current calibration puts each target")
         self.show_current.setChecked(True)
@@ -458,16 +464,24 @@ class FixTrainCalibrationWindow(QMainWindow):
         selected = self._selected_target()
         grey_others = self.highlight_selected.isChecked() and selected is not None
         # selected target drawn last so it is on top
+        shade = self.shade_by_time.isChecked()
         for t in sorted(self.targets, key=lambda t: t == selected):
             color = self.target_colors[t]
-            hv = self.eye_data.hv[self.plot_idx[t]]
+            idx = self.plot_idx[t]
+            if shade:
+                frac = self._time_fraction(idx)
+                idx = idx[np.argsort(frac)]  # later samples drawn on top
+                colors = self._shaded_colors(color, np.sort(frac))
+            else:
+                colors = np.tile(to_rgba(color, 0.35), (len(idx), 1))
+            hv = self.eye_data.hv[idx]
             if grey_others and t != selected:
                 av.scatter(hv[:, 0], hv[:, 1], s=3, color="0.75", alpha=0.25, linewidths=0, rasterized=True)
             else:
-                av.scatter(hv[:, 0], hv[:, 1], s=4, color=color, alpha=0.35, linewidths=0, rasterized=True)
+                av.scatter(hv[:, 0], hv[:, 1], s=4, c=colors, linewidths=0, rasterized=True)
             if cal is not None and len(hv):
                 deg = cal.volt_to_deg(hv)
-                ad.scatter(deg[:, 0], deg[:, 1], s=3, color=color, alpha=0.25, linewidths=0, rasterized=True)
+                ad.scatter(deg[:, 0], deg[:, 1], s=3, c=colors, linewidths=0, rasterized=True)
             ad.scatter([t[0]], [t[1]], marker="s", s=160, color=color, edgecolors="black", linewidths=1.5,
                        zorder=5)
 
@@ -489,6 +503,23 @@ class FixTrainCalibrationWindow(QMainWindow):
 
         ad.set_aspect("equal", adjustable="datalim")
         self.canvas.draw_idle()
+
+    def _time_fraction(self, idx: np.ndarray) -> np.ndarray:
+        """0 = start, 1 = end of each sample's image-up window (after Skip first / Skip last)."""
+        d = self.eye_data
+        a = d.ms_after_on[idx] - self.skip_first_ms.value()
+        b = d.ms_before_off[idx] - self.skip_last_ms.value()
+        return np.clip(a / np.maximum(a + b, 1e-9), 0, 1)
+
+    @staticmethod
+    def _shaded_colors(color, frac: np.ndarray) -> np.ndarray:
+        """Target colour mixed with white: light and faint early in the window, full colour late."""
+        rgb = np.array(to_rgba(color)[:3])
+        weight = 0.25 + 0.75 * frac[:, None]
+        out = np.empty((len(frac), 4))
+        out[:, :3] = weight * rgb + (1 - weight) * 1.0
+        out[:, 3] = 0.3 + 0.45 * frac
+        return out
 
     def _set_status(self, text):
         self.status.setText(text)
