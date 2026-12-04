@@ -133,6 +133,7 @@ public class FixTrainConfig {
         scene.setEyeMonitor(classicConfig.eyeMonitor());
         scene.setFixCalEventListeners(fixCalEventListeners());
         scene.setCalibrationDegree(calibrationDegree);
+        scene.setBackgroundColor(classicConfig.xperBackgroundColor());
         return scene;
     }
 
