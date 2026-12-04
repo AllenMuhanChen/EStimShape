@@ -26,7 +26,6 @@ import org.xper.experiment.TaskDataSource;
 import org.xper.experiment.listener.ExperimentEventListener;
 import org.xper.experiment.listener.MessageDispatcherController;
 import org.xper.experiment.mock.NullTaskDoneCache;
-import org.xper.eye.listener.EyeDeviceMessageListener;
 import org.xper.eye.mapping.MappingAlgorithm;
 import org.xper.eye.vo.EyeDeviceReading;
 import org.xper.eye.vo.EyeWindow;
@@ -66,10 +65,6 @@ public class FixTrainConfig {
 
     @ExternalValue("fixtrain.juice")
     public boolean juiceEnabled;
-
-    /** write the calibration fitted during the session to SystemVar when the experiment is stopped */
-    @ExternalValue("fixtrain.save_calibration")
-    public boolean saveCalibration;
 
     @Bean
     /*
@@ -138,22 +133,7 @@ public class FixTrainConfig {
         scene.setEyeMonitor(classicConfig.eyeMonitor());
         scene.setFixCalEventListeners(fixCalEventListeners());
         scene.setCalibrationDegree(calibrationDegree);
-        scene.setDeviceDbVariableMap(classicConfig.xperEyeDeviceParameterIdDbVariableMap());
-        scene.setEyeZeroDbVariableMap(classicConfig.xperEyeZeroIdDbVariableMap());
-        scene.setDbUtil(baseConfig.dbUtil());
-        scene.setSaveCalibration(saveCalibration);
         return scene;
-    }
-
-    /**
-     * The scene needs the eye readings to compute the calibration.
-     */
-    @Bean(scope = DefaultScopes.PROTOTYPE)
-    public List<EyeDeviceMessageListener> eyeDeviceMessageListeners () {
-        List<EyeDeviceMessageListener> listeners = new LinkedList<EyeDeviceMessageListener>();
-        listeners.add(taskScene());
-        listeners.add(messageDispatcher());
-        return listeners;
     }
 
     @Bean(scope = DefaultScopes.PROTOTYPE)

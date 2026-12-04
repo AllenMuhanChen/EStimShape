@@ -33,8 +33,6 @@ fixtrain.default_size=10
 fixtrain.calibration_degree=5
 # juice after each completed trial (the console's reward button works either way)
 fixtrain.juice=true
-# write the calibration fitted during the session to SystemVar when the experiment is stopped
-fixtrain.save_calibration=true
 
 #############################################################################
 # parameters - xper

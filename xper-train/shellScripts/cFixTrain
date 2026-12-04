@@ -7,8 +7,7 @@
 #   A / D        : switch target type (random image <-> square)
 #   W / S        : move the 4 outer points further / closer (calibration degree)
 #   mouse wheel  : make the target bigger / smaller
-# When you stop the experiment, the calibration fitted from this session's successful trials
-# is written to SystemVar (unless fixtrain.save_calibration=false in xper.properties.fixtrain).
+# Set the calibration afterwards with fixtrain_calibration_gui.py (EStimShapeAnalysis/src/eyecal).
 source version
 source paths
 
