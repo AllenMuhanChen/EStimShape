@@ -1,0 +1,59 @@
+#!/bin/bash
+# FixTrain console (fixation training). Uses the per-monkey FixTrain DB in VERSION_FIXTRAIN,
+# which setup_fixtrain_db.py creates / switches to.
+# On the monkey computer, start fixtrain.jar (dist/allen) the same way as the other experiment jars.
+#
+# Console keys (press F to switch to the fixation training plugin):
+#   A / D        : switch target type (random image <-> square)
+#   W / S        : move the 4 outer points further / closer (calibration degree)
+#   mouse wheel  : make the target bigger / smaller
+# When you stop the experiment, the calibration fitted from this session's successful trials
+# is written to SystemVar (unless fixtrain.save_calibration=false in xper.properties.fixtrain).
+source version
+source paths
+
+### PARAMETERS ###
+# eye window (deg). Start big, tighten as the monkey improves.
+eyeWinSize=10.0
+eyeWinBase=$eyeWinSize
+# fixation hold the monkey must complete for juice (ms) = slideLength (1 slide per trial)
+slideLength=500
+# time the eye must stay in the window before the hold starts (ms)
+eyeInHoldTime=200
+# time allowed to bring the eye into the window (ms)
+timeAllowedForInitialEyeIn=2000
+interTrialInterval=1000
+# failures in a row before the punishment delay; 0 = never punish
+streakToStartPunishment=0
+punishmentDelay=0
+# square target colour (r, g, b, 0-1)
+fixColorR=1
+fixColorG=0
+fixColorB=0
+# background grey (0-1)
+background=0.15
+##################
+
+mysql --host=172.30.6.61 --user=xper_rw --password=up2nite $VERSION_FIXTRAIN <<EOSQL
+UPDATE SystemVar SET val=$eyeWinBase WHERE name='xper_eye_window_algorithm_base_window_size';
+UPDATE SystemVar SET val=$eyeWinSize WHERE name='xper_eye_window_algorithm_initial_window_size';
+UPDATE SystemVar SET val=1 WHERE name='xper_slides_per_trial';
+UPDATE SystemVar SET val=$slideLength WHERE name='xper_slide_length';
+UPDATE SystemVar SET val=0 WHERE name='xper_inter_slide_interval';
+UPDATE SystemVar SET val=$eyeInHoldTime WHERE name='xper_required_eye_in_and_hold_time';
+UPDATE SystemVar SET val=$timeAllowedForInitialEyeIn WHERE name='xper_time_allowed_for_initial_eye_in';
+UPDATE SystemVar SET val=$interTrialInterval WHERE name='xper_inter_trial_interval';
+UPDATE SystemVar SET val=$streakToStartPunishment WHERE name='xper_streak_to_start_punishment';
+UPDATE SystemVar SET val=$punishmentDelay WHERE name='xper_punishment_delay_length';
+UPDATE SystemVar SET val=$fixColorR WHERE name='xper_fixation_point_color' AND arr_ind=0;
+UPDATE SystemVar SET val=$fixColorG WHERE name='xper_fixation_point_color' AND arr_ind=1;
+UPDATE SystemVar SET val=$fixColorB WHERE name='xper_fixation_point_color' AND arr_ind=2;
+UPDATE SystemVar SET val=$background WHERE name='xper_background_color' AND arr_ind=0;
+UPDATE SystemVar SET val=$background WHERE name='xper_background_color' AND arr_ind=1;
+UPDATE SystemVar SET val=$background WHERE name='xper_background_color' AND arr_ind=2;
+EOSQL
+
+sudo -S <<< Whedon101 cp $XPER_PROPERTIES_FIXTRAIN $DIST/xper.properties
+sudo -S <<< Whedon101 cp $XPER_PROPERTIES_FIXTRAIN $DIST/allen/xper.properties
+cd $DIST/allen
+java -jar fixtrain_console.jar

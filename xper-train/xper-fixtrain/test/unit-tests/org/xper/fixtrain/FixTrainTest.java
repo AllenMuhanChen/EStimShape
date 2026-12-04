@@ -5,7 +5,7 @@ import org.junit.Ignore;
 import org.junit.Test;
 import org.springframework.config.java.context.JavaConfigApplicationContext;
 import org.xper.XperConfig;
-import org.xper.console.ExperimentConsole;
+import org.xper.allen.fixcal.RewardButtonExperimentConsole;
 import org.xper.exception.ExperimentSetupException;
 import org.xper.experiment.ExperimentRunner;
 import org.xper.util.DbUtil;
@@ -29,7 +29,7 @@ public class FixTrainTest {
     @Test
     @Ignore
     public void main() {
-        ExperimentConsole console = context.getBean(ExperimentConsole.class);
+        RewardButtonExperimentConsole console = context.getBean(RewardButtonExperimentConsole.class);
         console.run();
 
 

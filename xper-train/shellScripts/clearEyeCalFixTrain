@@ -1,0 +1,28 @@
+#!/bin/bash
+# Resets the eye calibration in the current monkey's FixTrain DB (VERSION_FIXTRAIN) to
+# identity mapping and zero eye zero, e.g. for a new monkey or a bad calibration.
+# This also deletes the history of calibrations saved in that DB.
+source version
+source paths
+
+mysql --host=172.30.6.61 --user=xper_rw --password=up2nite $VERSION_FIXTRAIN << EOF2
+DELETE from SystemVar where name = 'xper_left_iscan_eye_zero';
+DELETE from SystemVar where name = 'xper_right_iscan_eye_zero';
+DELETE from SystemVar where name = 'xper_left_iscan_mapping_algorithm_parameter';
+DELETE from SystemVar where name = 'xper_right_iscan_mapping_algorithm_parameter';
+
+INSERT INTO \`SystemVar\` (\`name\`, \`arr_ind\`, \`tstamp\`, \`val\`)
+VALUES
+    ('xper_right_iscan_mapping_algorithm_parameter', 3, 1097000000000340, '1'),
+    ('xper_right_iscan_mapping_algorithm_parameter', 2, 1097000000000340, '0'),
+    ('xper_right_iscan_mapping_algorithm_parameter', 1, 1097000000000340, '0'),
+    ('xper_right_iscan_mapping_algorithm_parameter', 0, 1097000000000340, '1'),
+    ('xper_left_iscan_mapping_algorithm_parameter', 0, 1097000000000340, '1'),
+    ('xper_left_iscan_mapping_algorithm_parameter', 1, 1097000000000340, '0'),
+    ('xper_left_iscan_mapping_algorithm_parameter', 2, 1097000000000340, '0'),
+    ('xper_left_iscan_mapping_algorithm_parameter', 3, 1097000000000340, '1'),
+    ('xper_right_iscan_eye_zero', 0, 1097000000000320, '0'),
+    ('xper_right_iscan_eye_zero', 1, 1097000000000320, '0'),
+    ('xper_left_iscan_eye_zero', 0, 1097000000000320, '0'),
+    ('xper_left_iscan_eye_zero', 1, 1097000000000320, '0');
+EOF2

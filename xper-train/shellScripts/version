@@ -5,3 +5,4 @@ VERSION_ISOGABOR=allen_isogabor_exp_260702_0
 VERSION_GA=allen_ga_exp_260702_0
 VERSION_LIGHTNESS=allen_lightness_exp_260702_0
 VERSION_SHUFFLE=allen_shuffle_exp_260702_0
+VERSION_FIXTRAIN=allen_fixtrain_MONKEY

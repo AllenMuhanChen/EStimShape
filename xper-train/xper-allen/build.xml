@@ -5,6 +5,7 @@
 	<property name="native.home" location="${basedir}/../xper-native" />
 	<property name="dist.home" location="${basedir}/../dist" />
 	<property name="allen.home" location="${dist.home}/allen" />
+	<property name="fixtrain.home" location="${basedir}/../xper-fixtrain" />
 
 
 	<target name="clean">
@@ -55,6 +56,12 @@
 		<javac srcdir="app" destdir="${build.home}" debug="true" debuglevel="lines,vars,source">
 			<classpath refid="classpath" />
 		</javac>
+		<!-- FixTrain (fixation training) lives in its own module but uses xper-allen's reward button,
+		     so it is compiled here into xper_allen.jar -->
+		<javac srcdir="${fixtrain.home}/src:${fixtrain.home}/app" destdir="${build.home}" debug="true" debuglevel="lines,vars,source">
+			<classpath refid="classpath" />
+			<classpath path="${build.home}" />
+		</javac>
 	</target>
 
 
@@ -79,6 +86,26 @@
 			</fileset>
 			<manifest>
 				<attribute name="Main-Class" value="org.xper.allen.app.fixcal.RewardButtonFixCalExperiment" />
+				<attribute name="Class-Path" value=". ${manifest.classpath} xper.jar xper_allen.jar "/>
+			</manifest>
+		</jar>
+
+		<jar jarfile="${allen.home}/fixtrain_console.jar">
+			<fileset dir="${build.home}">
+				<include name="org/xper/fixtrain/app/FixTrainConsole.class" />
+			</fileset>
+			<manifest>
+				<attribute name="Main-Class" value="org.xper.fixtrain.app.FixTrainConsole" />
+				<attribute name="Class-Path" value=". ${manifest.classpath} xper.jar xper_allen.jar "/>
+			</manifest>
+		</jar>
+
+		<jar jarfile="${allen.home}/fixtrain.jar">
+			<fileset dir="${build.home}">
+				<include name="org/xper/fixtrain/app/FixTrainExperiment.class" />
+			</fileset>
+			<manifest>
+				<attribute name="Main-Class" value="org.xper.fixtrain.app.FixTrainExperiment" />
 				<attribute name="Class-Path" value=". ${manifest.classpath} xper.jar xper_allen.jar "/>
 			</manifest>
 		</jar>

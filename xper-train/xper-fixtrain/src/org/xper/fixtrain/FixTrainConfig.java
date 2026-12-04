@@ -5,6 +5,11 @@ import org.springframework.config.java.annotation.*;
 import org.springframework.config.java.annotation.valuesource.SystemPropertiesValueSource;
 import org.springframework.config.java.plugin.context.AnnotationDrivenConfig;
 import org.springframework.config.java.util.DefaultScopes;
+import org.xper.acq.mock.SocketSamplingDeviceServer;
+import org.xper.allen.fixcal.RewardButtonExperimentConsole;
+import org.xper.allen.fixcal.RewardButtonExperimentConsoleModel;
+import org.xper.allen.nafc.experiment.RewardButtonExperimentRunner;
+import org.xper.allen.nafc.experiment.RewardButtonExperimentRunnerClient;
 import org.xper.classic.JuiceController;
 import org.xper.classic.TrialEventListener;
 import org.xper.classic.TrialExperimentMessageHandler;
@@ -12,7 +17,6 @@ import org.xper.classic.vo.SlideTrialExperimentState;
 import org.xper.config.AcqConfig;
 import org.xper.config.BaseConfig;
 import org.xper.config.ClassicConfig;
-import org.xper.console.ExperimentConsole;
 import org.xper.console.ExperimentMessageReceiver;
 import org.xper.console.IConsolePlugin;
 import org.xper.drawing.Coordinates2D;
@@ -22,6 +26,8 @@ import org.xper.experiment.TaskDataSource;
 import org.xper.experiment.listener.ExperimentEventListener;
 import org.xper.experiment.listener.MessageDispatcherController;
 import org.xper.experiment.mock.NullTaskDoneCache;
+import org.xper.eye.listener.EyeDeviceMessageListener;
+import org.xper.eye.mapping.MappingAlgorithm;
 import org.xper.eye.vo.EyeDeviceReading;
 import org.xper.eye.vo.EyeWindow;
 import org.xper.fixcal.FixCalEventListener;
@@ -31,6 +37,7 @@ import org.xper.fixtrain.console.FixTrainConsolePlugin;
 import org.xper.fixtrain.drawing.FixTrainDrawable;
 import org.xper.fixtrain.drawing.FixTrainFixationPoint;
 import org.xper.fixtrain.drawing.FixTrainRandImage;
+import org.xper.juice.Juice;
 import org.xper.juice.mock.NullDynamicJuice;
 
 import java.util.*;
@@ -59,6 +66,10 @@ public class FixTrainConfig {
 
     @ExternalValue("fixtrain.juice")
     public boolean juiceEnabled;
+
+    /** write the calibration fitted during the session to SystemVar when the experiment is stopped */
+    @ExternalValue("fixtrain.save_calibration")
+    public boolean saveCalibration;
 
     @Bean
     /*
@@ -104,9 +115,11 @@ public class FixTrainConfig {
         state.setTimeBeforeFixationPointOn(classicConfig.xperTimeBeforeFixationPointOn());
         state.setTimeAllowedForInitialEyeIn(classicConfig.xperTimeAllowedForInitialEyeIn());
         state.setRequiredEyeInHoldTime(classicConfig.xperRequiredEyeInHoldTime());
-        state.setSlidePerTrial(1);				// these are to set the total fixation time
-        state.setSlideLength(500);				// msec
-        state.setInterSlideInterval(500);		// msec
+        // total required fixation time = slides per trial x slide length (+ inter slide intervals),
+        // read from SystemVar so it can be lengthened from cFixTrain as the monkey improves
+        state.setSlidePerTrial(classicConfig.xperSlidePerTrial());
+        state.setSlideLength(classicConfig.xperSlideLength());
+        state.setInterSlideInterval(classicConfig.xperInterSlideInterval());
         state.setDoEmptyTask(xperDoEmptyTask());
         state.setSleepWhileWait(true);
         state.setPause(classicConfig.xperExperimentInitialPause());
@@ -124,7 +137,23 @@ public class FixTrainConfig {
         scene.setFixTrainObjectMap(fixTrainObjectMap());
         scene.setEyeMonitor(classicConfig.eyeMonitor());
         scene.setFixCalEventListeners(fixCalEventListeners());
+        scene.setCalibrationDegree(calibrationDegree);
+        scene.setDeviceDbVariableMap(classicConfig.xperEyeDeviceParameterIdDbVariableMap());
+        scene.setEyeZeroDbVariableMap(classicConfig.xperEyeZeroIdDbVariableMap());
+        scene.setDbUtil(baseConfig.dbUtil());
+        scene.setSaveCalibration(saveCalibration);
         return scene;
+    }
+
+    /**
+     * The scene needs the eye readings to compute the calibration.
+     */
+    @Bean(scope = DefaultScopes.PROTOTYPE)
+    public List<EyeDeviceMessageListener> eyeDeviceMessageListeners () {
+        List<EyeDeviceMessageListener> listeners = new LinkedList<EyeDeviceMessageListener>();
+        listeners.add(taskScene());
+        listeners.add(messageDispatcher());
+        return listeners;
     }
 
     @Bean(scope = DefaultScopes.PROTOTYPE)
@@ -225,14 +254,18 @@ public class FixTrainConfig {
         return dispatcher;
     }
 
+    /*
+     * Console with the manual reward button (same as cCal's RewardButtonFixCalConfig),
+     * plus the fixation training plugin.
+     */
     @Bean
-    public ExperimentConsole experimentConsole () {
-        ExperimentConsole console = new ExperimentConsole();
+    public RewardButtonExperimentConsole experimentConsole () {
+        RewardButtonExperimentConsole console = new RewardButtonExperimentConsole();
 
         console.setPaused(classicConfig.xperExperimentInitialPause());
         console.setConsoleRenderer(classicConfig.consoleRenderer());
         console.setMonkeyScreenDimension(classicConfig.monkeyWindow().getScreenDimension());
-        console.setModel(classicConfig.experimentConsoleModel());
+        console.setModel(experimentConsoleModel());
         console.setCanvasScaleFactor(3);
 
         ExperimentMessageReceiver receiver = classicConfig.messageReceiver();
@@ -243,6 +276,63 @@ public class FixTrainConfig {
         plugins.add(fixTrainConsolePlugin());
         console.setConsolePlugins(plugins);
         return console;
+    }
+
+    @Bean
+    public RewardButtonExperimentConsoleModel experimentConsoleModel () {
+        RewardButtonExperimentConsoleModel model = new RewardButtonExperimentConsoleModel();
+        model.setMessageReceiver(classicConfig.messageReceiver());
+        model.setLocalTimeUtil(baseConfig.localTimeUtil());
+
+        HashMap<String, MappingAlgorithm> eyeMappingAlgorithm = new HashMap<String, MappingAlgorithm>();
+        eyeMappingAlgorithm.put(classicConfig.xperLeftIscanId(), classicConfig.leftIscanMappingAlgorithm());
+        eyeMappingAlgorithm.put(classicConfig.xperRightIscanId(), classicConfig.rightIscanMappingAlgorithm());
+        model.setEyeMappingAlgorithm(eyeMappingAlgorithm);
+
+        model.setExperimentRunnerClient(experimentRunnerClient());
+        model.setChannelMap(classicConfig.iscanChannelMap());
+        model.setMessageHandler(messageHandler());
+
+        if (classicConfig.consoleEyeSimulation || acqConfig.acqDriverName.equalsIgnoreCase(acqConfig.DAQ_NONE)) {
+            // socket sampling server for eye simulation
+            SocketSamplingDeviceServer server = new SocketSamplingDeviceServer();
+            server.setHost(classicConfig.consoleHost);
+            server.setSamplingDevice(model);
+            HashMap<Integer, Double> data = new HashMap<Integer, Double>();
+            data.put(classicConfig.xperLeftIscanXChannel(), new Double(0));
+            data.put(classicConfig.xperLeftIscanYChannel(), new Double(0));
+            data.put(classicConfig.xperRightIscanXChannel(), new Double(0));
+            data.put(classicConfig.xperRightIscanYChannel(), new Double(0));
+            server.setCurrentChannelData(data);
+
+            model.setSamplingServer(server);
+        }
+        return model;
+    }
+
+    @Bean
+    public RewardButtonExperimentRunner experimentRunner () {
+        RewardButtonExperimentRunner runner = new RewardButtonExperimentRunner();
+        runner.setHost(classicConfig.experimentHost);
+        runner.setExperiment(classicConfig.experiment());
+        runner.setJuice(manualRewardJuice());
+        runner.setDbUtil(baseConfig.dbUtil());
+        runner.setTimeUtil(baseConfig.localTimeUtil());
+        return runner;
+    }
+
+    /** Juice for the console's reward button. Works even when fixtrain.juice=false. */
+    @Bean
+    public Juice manualRewardJuice() {
+        if (acqConfig.acqDriverName.equalsIgnoreCase(acqConfig.DAQ_NONE)) {
+            return new NullDynamicJuice();
+        }
+        return classicConfig.xperDynamicJuice();
+    }
+
+    @Bean
+    public RewardButtonExperimentRunnerClient experimentRunnerClient() {
+        return new RewardButtonExperimentRunnerClient(classicConfig.experimentHost);
     }
 
     @Bean
@@ -288,13 +378,4 @@ public class FixTrainConfig {
         return false;
     }
 
-    @Bean
-    public Double xperEyeWindowAlgorithmBaseWindowSize() {
-        return 45.0;
-    }
-
-    @Bean
-    public Double xperEyeWindowAlgorithmInitialWindowSize() {
-        return 45.0;
-    }
 }
