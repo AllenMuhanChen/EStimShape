@@ -10,15 +10,19 @@ tighten the eye window in cFixTrain and repeat.
 
 How to use:
   1. Set `monkey` at the top of main() and run this script.
-  2. Pick one or more sessions (ctrl/shift-click), the eye, and press "Load eye data".
+  2. Pick one or more sessions (ctrl/shift-click) and press "Load eye data" (loads both eyes;
+     the Eye box switches between them, each eye keeps its own centroids).
+     "Delete selected sessions" permanently removes bad sessions from the DB (after a confirmation).
+     "Skip first / last ms" drops samples from the start / end of every image-up period
+     (e.g. while the eye is still moving to the image); it updates the plots without reloading.
   3. Select a target in the Targets list, then click its cloud's centre in the left plot
      (the next target without a centroid is selected automatically). Click again to move it.
      Zoom/pan with the toolbar; clicks don't place centroids while zoom/pan is on.
   4. With 3+ targets placed (not all on one line) the new calibration is fitted. The right plot
      shows the same eye samples in degrees with that calibration: clouds should sit on their
      target squares.
-  5. "Save calibration to DB" writes it to SystemVar (new rows; older calibrations are kept
-     as history).
+  5. "Save calibration to DB" writes it to SystemVar for each eye that has a fit (new rows;
+     older calibrations are kept as history).
 
 Calibration model (xper LinearMappingAlgorithm):
   H = H0 + Sxh*X + Syh*Y,  V = V0 + Sxv*X + Syv*Y   (X, Y deg; H, V volts)
@@ -31,8 +35,8 @@ import numpy as np
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel,
-                             QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSplitter,
-                             QVBoxLayout, QWidget)
+                             QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSpinBox,
+                             QSplitter, QVBoxLayout, QWidget)
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from matplotlib import colormaps
@@ -65,22 +69,45 @@ def run_gui(db, default_eye="leftIscan", max_points_per_target=4000):
     app.exec_()
 
 
+class _EyeState:
+    """Everything that is per eye (both eyes are loaded together; the Eye box switches between them)."""
+
+    def __init__(self):
+        self.loaded_data: Optional[EyeData] = None  # everything loaded
+        self.eye_data: Optional[EyeData] = None  # after completed-only / time trimming
+        self.target_trial_counts: Dict[Target, int] = {}
+        self.plot_idx: Dict[Target, np.ndarray] = {}
+        self.centroids: Dict[Target, Tuple[float, float]] = {}
+        self.current_cal: Optional[Calibration] = None
+        self.new_cal: Optional[Calibration] = None
+        self.fit_problem: str = ""
+
+
+def _eye_property(name):
+    return property(lambda self: getattr(self.state, name), lambda self, v: setattr(self.state, name, v))
+
+
 class FixTrainCalibrationWindow(QMainWindow):
+    # per-eye state of the eye selected in the Eye box
+    loaded_data = _eye_property("loaded_data")
+    eye_data = _eye_property("eye_data")
+    target_trial_counts = _eye_property("target_trial_counts")
+    plot_idx = _eye_property("plot_idx")
+    centroids = _eye_property("centroids")
+    current_cal = _eye_property("current_cal")
+    new_cal = _eye_property("new_cal")
+    fit_problem = _eye_property("fit_problem")
+
     def __init__(self, db, default_eye="leftIscan", max_points_per_target=4000):
         super().__init__()
         self.db = db
         self.max_points_per_target = max_points_per_target
         self.rng = np.random.default_rng(0)
 
-        self.eye_data: Optional[EyeData] = None
-        self.loaded_eye: Optional[str] = None
+        self.eye_states = {eye: _EyeState() for eye in EYE_IDS}
+        self.loaded = False
         self.targets: List[Target] = []
         self.target_colors: Dict[Target, tuple] = {}
-        self.target_trial_counts: Dict[Target, int] = {}
-        self.centroids: Dict[Target, Tuple[float, float]] = {}
-        self.current_cal: Optional[Calibration] = None
-        self.new_cal: Optional[Calibration] = None
-        self.fit_problem: str = ""
 
         self.setWindowTitle(f"FixTrain eye calibration: {db.database}")
         self.resize(1700, 900)
@@ -100,16 +127,39 @@ class FixTrainCalibrationWindow(QMainWindow):
         self.session_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         c.addWidget(self.session_list, stretch=2)
 
+        self.delete_button = QPushButton("Delete selected sessions…")
+        self.delete_button.clicked.connect(self._delete_sessions)
+        c.addWidget(self.delete_button)
+
         row = QHBoxLayout()
-        row.addWidget(QLabel("Eye:"))
+        row.addWidget(QLabel("Eye (both are loaded):"))
         self.eye_combo = QComboBox()
         self.eye_combo.addItems(EYE_IDS)
         self.eye_combo.setCurrentText(default_eye)
+        self.eye_combo.currentTextChanged.connect(self._on_eye_changed)
         row.addWidget(self.eye_combo)
         c.addLayout(row)
 
         self.completed_only = QCheckBox("Completed trials only")
+        self.completed_only.stateChanged.connect(self._apply_filters)
         c.addWidget(self.completed_only)
+
+        # cut time off the start / end of each image-up period
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Skip first"))
+        self.skip_first_ms = QSpinBox()
+        row.addWidget(QLabel("ms"))
+        row.insertWidget(1, self.skip_first_ms)
+        row.addWidget(QLabel("   Skip last"))
+        self.skip_last_ms = QSpinBox()
+        row.addWidget(self.skip_last_ms)
+        row.addWidget(QLabel("ms"))
+        for box in (self.skip_first_ms, self.skip_last_ms):
+            box.setRange(0, 60000)
+            box.setSingleStep(50)
+            box.setKeyboardTracking(False)
+            box.valueChanged.connect(self._apply_filters)
+        c.addLayout(row)
 
         self.load_button = QPushButton("Load eye data")
         self.load_button.clicked.connect(self._load_eye_data)
@@ -148,7 +198,7 @@ class FixTrainCalibrationWindow(QMainWindow):
         self.cal_label.setWordWrap(True)
         c.addWidget(self.cal_label)
 
-        self.save_button = QPushButton("Save calibration to DB")
+        self.save_button = QPushButton("Save calibration to DB (both eyes)")
         self.save_button.clicked.connect(self._save)
         self.save_button.setEnabled(False)
         c.addWidget(self.save_button)
@@ -186,47 +236,103 @@ class FixTrainCalibrationWindow(QMainWindow):
         else:
             self._set_status(f"No FixTrain sessions with trials in {self.db.database} yet.")
 
+    def _delete_sessions(self):
+        rows = sorted(i.row() for i in self.session_list.selectedIndexes())
+        if not rows:
+            self._set_status("Select the sessions to delete.")
+            return
+        sessions = [self.sessions[r] for r in rows]
+        listing = "\n".join(s.label() for s in sessions)
+        answer = QMessageBox.warning(
+            self, "Delete sessions",
+            f"Permanently delete these sessions from {self.db.database}?\n\n{listing}\n\n"
+            f"This removes their BehMsg and BehMsgEye rows and cannot be undone. "
+            f"Saved calibrations (SystemVar) are kept.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes:
+            return
+        n_beh = n_eye = 0
+        for sess in sessions:
+            b, e = self.db.delete_session(sess)
+            n_beh += b
+            n_eye += e
+        self._load_sessions()
+        self._set_status(f"Deleted {len(sessions)} session(s): {n_beh} BehMsg and {n_eye} BehMsgEye rows. "
+                         f"Press Load eye data to refresh the plots.")
+
+    @property
+    def state(self) -> _EyeState:
+        return self.eye_states[self.eye_combo.currentText()]
+
+    @property
+    def loaded_eye(self) -> str:
+        return self.eye_combo.currentText()
+
     def _load_eye_data(self):
         rows = sorted(i.row() for i in self.session_list.selectedIndexes())
         if not rows:
             self._set_status("Select at least one session.")
             return
-        eye = self.eye_combo.currentText()
         self._set_status("Loading ...")
         QApplication.processEvents()
-        data, trials = load_eye_data(self.db, [self.sessions[r] for r in rows], eye)
-        if self.completed_only.isChecked():
-            keep = data.completed
-            data = EyeData(data.hv[keep], data.target[keep], data.completed[keep], data.trial_index[keep])
-        self.eye_data = data
-        self.loaded_eye = eye
-        self.current_cal = self.db.read_calibration(eye)
+        data = load_eye_data(self.db, [self.sessions[r] for r in rows], EYE_IDS)
 
-        self.targets = data.targets()
+        targets = set()
+        for d in data.values():
+            targets.update(d.targets())
+        self.targets = sorted(targets, key=lambda t: (np.hypot(*t), np.arctan2(t[1], t[0])))
         cmap = colormaps["tab10"] if len(self.targets) <= 10 else colormaps["tab20"]
         self.target_colors = {t: cmap(i % cmap.N) for i, t in enumerate(self.targets)}
-        self.target_trial_counts = {}
-        for t in self.targets:
-            mask = self._mask(t)
-            self.target_trial_counts[t] = len(np.unique(data.trial_index[mask]))
-        # keep centroids that still match a loaded target (e.g. after adding a session)
-        self.centroids = {t: c for t, c in self.centroids.items() if t in self.target_colors}
-        self._subsample()
+        for eye, st in self.eye_states.items():
+            st.loaded_data = data[eye]
+            st.current_cal = self.db.read_calibration(eye)
+            # keep centroids that still match a loaded target (e.g. after adding a session)
+            st.centroids = {t: c for t, c in st.centroids.items() if t in self.target_colors}
+        self.loaded = True
+        self._apply_filters(select_next=True)
+
+    def _on_eye_changed(self, _):
+        if not self.loaded:
+            return
         self._refresh_target_list(select_next=True)
         self._refit()
-        n_trials = len(np.unique(data.trial_index))
-        self._set_status(f"{eye}: {len(data.hv)} samples from {n_trials} trials, {len(self.targets)} target positions.")
+        self._update_status()
 
-    def _mask(self, t: Target) -> np.ndarray:
-        return np.all(np.isclose(self.eye_data.target, t, atol=1e-3), axis=1)
+    def _apply_filters(self, *_, select_next=False):
+        """Completed-only and skip first/last ms of each image-up period, for both eyes. No reloading."""
+        if not self.loaded:
+            return
+        for st in self.eye_states.values():
+            d = st.loaded_data
+            keep = (d.ms_after_on >= self.skip_first_ms.value()) & (d.ms_before_off >= self.skip_last_ms.value())
+            if self.completed_only.isChecked():
+                keep &= d.completed
+            st.eye_data = d.subset(keep)
+            st.target_trial_counts = {t: len(np.unique(st.eye_data.trial_index[self._mask(t, st.eye_data)]))
+                                      for t in self.targets}
+            st.plot_idx = self._subsample(st.eye_data)
+        self._refresh_target_list(select_next=select_next)
+        self._refit()
+        self._update_status()
 
-    def _subsample(self):
-        self.plot_idx = {}
+    def _update_status(self):
+        d = self.eye_data
+        n_trials = len(np.unique(d.trial_index))
+        self._set_status(f"{self.loaded_eye}: {len(d.hv)} samples from {n_trials} trials, "
+                         f"{len(self.targets)} target positions.")
+
+    def _mask(self, t: Target, data: Optional[EyeData] = None) -> np.ndarray:
+        data = self.eye_data if data is None else data
+        return np.all(np.isclose(data.target, t, atol=1e-3), axis=1)
+
+    def _subsample(self, data: EyeData) -> Dict[Target, np.ndarray]:
+        plot_idx = {}
         for t in self.targets:
-            idx = np.flatnonzero(self._mask(t))
+            idx = np.flatnonzero(self._mask(t, data))
             if len(idx) > self.max_points_per_target:
                 idx = self.rng.choice(idx, self.max_points_per_target, replace=False)
-            self.plot_idx[t] = idx
+            plot_idx[t] = idx
+        return plot_idx
 
     # ------------------------------------------------------------------ targets / centroids
     def _refresh_target_list(self, select_next=False):
@@ -257,7 +363,7 @@ class FixTrainCalibrationWindow(QMainWindow):
         if event.inaxes is not self.ax_volt or event.button != 1 or self.toolbar.mode:
             return
         t = self._selected_target()
-        if t is None or self.eye_data is None:
+        if t is None or not self.loaded:
             self._set_status("Load eye data and select a target first.")
             return
         self.centroids[t] = (event.xdata, event.ydata)
@@ -287,7 +393,7 @@ class FixTrainCalibrationWindow(QMainWindow):
                 self.new_cal = fit_calibration(placed, [self.centroids[t] for t in placed])
             except (ValueError, np.linalg.LinAlgError) as e:
                 self.fit_problem = str(e)
-        self.save_button.setEnabled(self.new_cal is not None)
+        self.save_button.setEnabled(any(st.new_cal is not None for st in self.eye_states.values()))
         self._update_cal_label()
         self._redraw()
 
@@ -303,21 +409,29 @@ class FixTrainCalibrationWindow(QMainWindow):
                 text += f"Centroid error with new fit: mean {np.mean(np.hypot(*resid.T)):.2f} deg\n"
         elif self.fit_problem:
             text += f"New calibration: {self.fit_problem}\n"
+        if self.loaded:
+            other = [e for e in EYE_IDS if e != self.loaded_eye][0]
+            text += f"\n{other}: " + ("new calibration fitted" if self.eye_states[other].new_cal
+                                       else "no new calibration yet") + "\n"
         self.cal_label.setText(text)
 
     def _save(self):
-        if self.new_cal is None:
+        fitted = {eye: st.new_cal for eye, st in self.eye_states.items() if st.new_cal is not None}
+        if not fitted:
             return
-        answer = QMessageBox.question(
-            self, "Save calibration",
-            f"Write the new calibration for {self.loaded_eye} to {self.db.database}?\n\n{self.new_cal}")
-        if answer != QMessageBox.Yes:
+        missing = [eye for eye in EYE_IDS if eye not in fitted]
+        text = f"Write the new calibration to {self.db.database}?\n\n"
+        text += "\n\n".join(f"{eye}:\n{cal}" for eye, cal in fitted.items())
+        if missing:
+            text += f"\n\n{', '.join(missing)} has no new calibration and is left as it is."
+        if QMessageBox.question(self, "Save calibration", text) != QMessageBox.Yes:
             return
-        tstamp = self.db.write_calibration(self.loaded_eye, self.new_cal)
-        self.current_cal = self.db.read_calibration(self.loaded_eye)
+        for eye, cal in fitted.items():
+            self.db.write_calibration(eye, cal)
+            self.eye_states[eye].current_cal = self.db.read_calibration(eye)
         self._update_cal_label()
         self._redraw()
-        self._set_status(f"Saved {self.loaded_eye} calibration to {self.db.database} (tstamp {tstamp}).")
+        self._set_status(f"Saved calibration for {', '.join(fitted)} to {self.db.database}.")
 
     # ------------------------------------------------------------------ plotting
     def _redraw(self):
@@ -332,14 +446,14 @@ class FixTrainCalibrationWindow(QMainWindow):
         for ax in (av, ad):
             ax.tick_params(labelsize=11)
 
-        if self.eye_data is None or not self.targets:
+        if not self.loaded or not self.targets:
             ad.set_title("Eye position (deg)", fontsize=14)
             self.canvas.draw_idle()
             return
 
         cal = self.new_cal or (self.current_cal if self.show_current.isChecked() else None)
-        ad.set_title("Eye (deg), new calibration" if self.new_cal else
-                     ("Eye (deg), current calibration" if cal else "Eye position (deg)"), fontsize=14)
+        ad.set_title("New calibration (deg)" if self.new_cal else
+                     ("Current calibration (deg)" if cal else "Eye position (deg)"), fontsize=14)
 
         selected = self._selected_target()
         grey_others = self.highlight_selected.isChecked() and selected is not None

@@ -126,6 +126,12 @@ class EyeData:
     target: np.ndarray  # (n, 2) deg, target of the trial each sample came from
     completed: np.ndarray  # (n,) bool, whether that trial was completed
     trial_index: np.ndarray  # (n,)
+    ms_after_on: np.ndarray = None  # (n,) ms since the image came on
+    ms_before_off: np.ndarray = None  # (n,) ms until the image went off
+
+    def subset(self, keep: np.ndarray) -> "EyeData":
+        return EyeData(self.hv[keep], self.target[keep], self.completed[keep], self.trial_index[keep],
+                       self.ms_after_on[keep], self.ms_before_off[keep])
 
     def targets(self) -> List[Tuple[float, float]]:
         uniq = {tuple(float(v) for v in np.round(t, 3)) for t in self.target}
@@ -186,7 +192,7 @@ def parse_eye_rows(eye_rows: List[Tuple[int, str]], eye_id: str) -> Tuple[np.nda
 
 
 def assign_samples_to_trials(ts: np.ndarray, hv: np.ndarray, trials: List[Trial]) -> EyeData:
-    keep_hv, keep_target, keep_done, keep_idx = [], [], [], []
+    keep_hv, keep_target, keep_done, keep_idx, keep_on, keep_off = [], [], [], [], [], []
     if len(ts):
         order = np.argsort(ts)
         ts, hv = ts[order], hv[order]
@@ -199,10 +205,16 @@ def assign_samples_to_trials(ts: np.ndarray, hv: np.ndarray, trials: List[Trial]
             keep_target.append(np.tile(tr.target, (hi - lo, 1)))
             keep_done.append(np.full(hi - lo, tr.completed))
             keep_idx.append(np.full(hi - lo, i))
+            keep_on.append((ts[lo:hi] - tr.image_on) / 1000.0)
+            keep_off.append((tr.image_off - ts[lo:hi]) / 1000.0)
     if not keep_hv:
-        return EyeData(np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0, bool), np.zeros(0, int))
+        return empty_eye_data()
     return EyeData(np.vstack(keep_hv), np.vstack(keep_target), np.concatenate(keep_done),
-                   np.concatenate(keep_idx))
+                   np.concatenate(keep_idx), np.concatenate(keep_on), np.concatenate(keep_off))
+
+
+def empty_eye_data() -> EyeData:
+    return EyeData(np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0, bool), np.zeros(0, int), np.zeros(0), np.zeros(0))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -242,6 +254,21 @@ class FixTrainDb:
                            "AND tstamp BETWEEN %s AND %s ORDER BY tstamp", (t0, t1))
         return [(int(t), msg) for t, msg in rows]
 
+    def delete_session(self, session: "Session") -> Tuple[int, int]:
+        """Deletes the session's BehMsg and BehMsgEye rows (its ExperimentStart..ExperimentStop range).
+        SystemVar (calibrations) is not touched. Returns (BehMsg rows, BehMsgEye rows) deleted."""
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM BehMsg WHERE tstamp BETWEEN %s AND %s", (session.start, session.stop))
+            n_beh = cur.rowcount
+            cur.execute("DELETE FROM BehMsgEye WHERE tstamp BETWEEN %s AND %s", (session.start, session.stop))
+            n_eye = cur.rowcount
+            conn.commit()
+        finally:
+            conn.close()
+        return n_beh, n_eye
+
     def read_calibration(self, eye_id: str) -> Calibration:
         prefix = _EYE_PREFIX[eye_id]
         rows = self._query(
@@ -280,19 +307,19 @@ def load_sessions(db: FixTrainDb) -> List[Session]:
     return find_sessions(db.behmsg(("ExperimentStart", "ExperimentStop", "CalibrationPointSetup")))
 
 
-def load_eye_data(db: FixTrainDb, sessions: List[Session], eye_id: str) -> Tuple[EyeData, List[Trial]]:
-    """Eye samples (eye_id) while the image was up, from all the given sessions."""
-    all_hv, all_target, all_done, all_idx, all_trials = [], [], [], [], []
+def load_eye_data(db: FixTrainDb, sessions: List[Session], eye_ids=tuple(EYE_IDS)) -> Dict[str, EyeData]:
+    """Eye samples while the image was up, from all the given sessions, for each eye (one DB read)."""
+    parts = {eye: [] for eye in eye_ids}
+    n_trials = 0
     for s in sessions:
         trials = parse_trials(db.behmsg(TRIAL_TYPES, s.start, s.stop))
-        ts, hv = parse_eye_rows(db.eye_messages(s.start, s.stop), eye_id)
-        d = assign_samples_to_trials(ts, hv, trials)
-        all_hv.append(d.hv)
-        all_target.append(d.target)
-        all_done.append(d.completed)
-        all_idx.append(d.trial_index + len(all_trials))
-        all_trials += trials
-    if not all_hv:
-        return EyeData(np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0, bool), np.zeros(0, int)), []
-    return EyeData(np.vstack(all_hv), np.vstack(all_target), np.concatenate(all_done),
-                   np.concatenate(all_idx)), all_trials
+        rows = db.eye_messages(s.start, s.stop)
+        for eye in eye_ids:
+            ts, hv = parse_eye_rows(rows, eye)
+            d = assign_samples_to_trials(ts, hv, trials)
+            d.trial_index = d.trial_index + n_trials
+            parts[eye].append(d)
+        n_trials += len(trials)
+    fields = ("hv", "target", "completed", "trial_index", "ms_after_on", "ms_before_off")
+    return {eye: (EyeData(*(np.concatenate([getattr(d, f) for d in ds]) for f in fields)) if ds else empty_eye_data())
+            for eye, ds in parts.items()}
