@@ -33,6 +33,7 @@ import org.xper.fixcal.FixCalEventListener;
 import org.xper.fixcal.FixCalMessageDispatcher;
 import org.xper.fixtrain.console.FixTrainClient;
 import org.xper.fixtrain.console.FixTrainConsolePlugin;
+import org.xper.fixtrain.console.FixTrainExperimentConsole;
 import org.xper.fixtrain.drawing.FixTrainDrawable;
 import org.xper.fixtrain.drawing.FixTrainFixationPoint;
 import org.xper.fixtrain.drawing.FixTrainRandImage;
@@ -241,7 +242,7 @@ public class FixTrainConfig {
      */
     @Bean
     public RewardButtonExperimentConsole experimentConsole () {
-        RewardButtonExperimentConsole console = new RewardButtonExperimentConsole();
+        RewardButtonExperimentConsole console = new FixTrainExperimentConsole();
 
         console.setPaused(classicConfig.xperExperimentInitialPause());
         console.setConsoleRenderer(classicConfig.consoleRenderer());
